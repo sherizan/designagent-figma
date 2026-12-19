@@ -2479,6 +2479,84 @@ let cursorReads = 0; // read/export commands in flight: the cursor must stay off
 let cursorMoves = 0; // moves in flight: a restore must not cancel them
 
 // Our own layer: never a design node. Auto-placement and node lists skip it.
+// list_page_nodes with filters: search the current page (or one subtree) by name, type and
+// text content. Type filters go through Figma's indexed findAllWithCriteria.
+const SEARCHABLE_TYPES = new Set<string>([
+  'FRAME', 'GROUP', 'SECTION', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE', 'TEXT', 'RECTANGLE',
+  'ELLIPSE', 'VECTOR', 'LINE', 'POLYGON', 'STAR', 'BOOLEAN_OPERATION', 'SLICE'
+]);
+
+async function searchLayers(params: Record<string, unknown>): Promise<unknown> {
+  const name = typeof params.name === 'string' ? params.name.trim().toLowerCase() : '';
+  const text = typeof params.text === 'string' ? params.text.trim().toLowerCase() : '';
+  const rawTypes = Array.isArray(params.type) ? params.type : params.type != null ? [params.type] : [];
+  const types = rawTypes.map((t) => String(t).trim().toUpperCase()).filter(Boolean);
+  const unknown = types.filter((t) => !SEARCHABLE_TYPES.has(t));
+  if (unknown.length > 0) {
+    throw new Error(`Unknown layer type ${unknown.join(', ')}. Use: ${Array.from(SEARCHABLE_TYPES).join(', ')}.`);
+  }
+  if (text && types.length > 0 && !types.includes('TEXT')) {
+    throw new Error('"text" matches text layers, so "type" must include TEXT (or be left out).');
+  }
+  const limit = Math.min(200, Math.max(1, Math.round(toNumber(params.limit, 50))));
+
+  let root: PageNode | (BaseNode & ChildrenMixin) = figma.currentPage;
+  if (params.within != null) {
+    const node = await getNodeByIdGuarded(String(params.within));
+    let page: BaseNode | null = node;
+    while (page && page.type !== 'PAGE') page = page.parent;
+    if (!node || !isSceneNode(node) || page !== figma.currentPage || !('findAllWithCriteria' in node)) {
+      throw new Error(`"within" must be a frame, group, section or component id on this page: ${String(params.within)}`);
+    }
+    root = node as BaseNode & ChildrenMixin;
+  }
+
+  const searchTypes = (text ? ['TEXT'] : types) as NodeType[];
+  const candidates: SceneNode[] =
+    searchTypes.length > 0
+      ? (root as ChildrenMixin).findAllWithCriteria({ types: searchTypes })
+      : (root as ChildrenMixin).findAll(() => true);
+
+  const inCursor = (node: BaseNode): boolean => {
+    for (let n: BaseNode | null = node; n && n.type !== 'PAGE'; n = n.parent) {
+      if (isCursorLayer(n)) return true;
+    }
+    return false;
+  };
+  const matches = candidates.filter((node) => {
+    if (name && !node.name.toLowerCase().includes(name)) return false;
+    if (text && !(node.type === 'TEXT' && node.characters.toLowerCase().includes(text))) return false;
+    return !inCursor(node);
+  });
+
+  const pathOf = (node: BaseNode): string => {
+    const parts: string[] = [];
+    for (let n = node.parent; n && n.type !== 'PAGE' && n.type !== 'DOCUMENT'; n = n.parent) {
+      parts.unshift(n.name);
+    }
+    return parts.join(' › ');
+  };
+  const nodes = matches.slice(0, limit).map((node) => {
+    const box = node as SceneNode & LayoutMixin;
+    return {
+      id: node.id,
+      name: node.name,
+      type: node.type,
+      path: pathOf(node),
+      width: 'width' in node ? Math.round(box.width) : 0,
+      height: 'height' in node ? Math.round(box.height) : 0,
+      ...(node.type === 'TEXT' ? { text: node.characters.slice(0, 80) } : {})
+    };
+  });
+  return {
+    page: figma.currentPage.name,
+    count: matches.length,
+    returned: nodes.length,
+    ...(matches.length > nodes.length ? { truncated: true } : {}),
+    nodes
+  };
+}
+
 function isCursorLayer(node: BaseNode): boolean {
   try {
     return 'getPluginData' in node && node.getPluginData(CURSOR_KEY) === '1';
@@ -2771,6 +2849,9 @@ async function runBridgeCommandInner(
       return { selectedNode: core.selectedNode, intent: core.intent, uiSpec: core.uiSpec };
     }
     case 'list_page_nodes': {
+      if (params.name != null || params.type != null || params.text != null || params.within != null) {
+        return searchLayers(params);
+      }
       const nodes = figma.currentPage.children.filter((child) => !isCursorLayer(child)).map((child) => ({
         id: child.id,
         name: child.name,
