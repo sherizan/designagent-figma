@@ -2503,7 +2503,9 @@ async function searchLayers(params: Record<string, unknown>): Promise<unknown> {
   let root: PageNode | (BaseNode & ChildrenMixin) = figma.currentPage;
   if (params.within != null) {
     const node = await getNodeByIdGuarded(String(params.within));
-    if (!node || !('findAllWithCriteria' in node)) {
+    let page: BaseNode | null = node;
+    while (page && page.type !== 'PAGE') page = page.parent;
+    if (!node || !isSceneNode(node) || page !== figma.currentPage || !('findAllWithCriteria' in node)) {
       throw new Error(`"within" must be a frame, group, section or component id on this page: ${String(params.within)}`);
     }
     root = node as BaseNode & ChildrenMixin;
