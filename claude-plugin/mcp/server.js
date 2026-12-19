@@ -3304,8 +3304,8 @@ var require_utils = __commonJS({
     var HOST_DELIMS = { "@": "%40", "/": "%2F", "?": "%3F", "#": "%23", ":": "%3A" };
     var HOST_DELIM_RE = /[@/?#:]/g;
     var HOST_DELIM_NO_COLON_RE = /[@/?#]/g;
-    function reescapeHostDelimiters(host, isIP2) {
-      const re = isIP2 ? HOST_DELIM_NO_COLON_RE : HOST_DELIM_RE;
+    function reescapeHostDelimiters(host, isIP3) {
+      const re = isIP3 ? HOST_DELIM_NO_COLON_RE : HOST_DELIM_RE;
       re.lastIndex = 0;
       return host.replace(re, (ch) => HOST_DELIMS[ch]);
     }
@@ -3787,7 +3787,7 @@ var require_fast_uri = __commonJS({
         fragment: void 0
       };
       let malformedAuthorityOrPort = false;
-      let isIP2 = false;
+      let isIP3 = false;
       if (options.reference === "suffix") {
         if (options.scheme) {
           uri = options.scheme + ":" + uri;
@@ -3817,9 +3817,9 @@ var require_fast_uri = __commonJS({
           if (ipv4result === false) {
             const ipv6result = normalizeIPv6(parsed.host);
             parsed.host = ipv6result.host.toLowerCase();
-            isIP2 = ipv6result.isIPV6;
+            isIP3 = ipv6result.isIPV6;
           } else {
-            isIP2 = true;
+            isIP3 = true;
           }
         }
         if (parsed.scheme === void 0 && parsed.userinfo === void 0 && parsed.host === void 0 && parsed.port === void 0 && parsed.query === void 0 && !parsed.path) {
@@ -3836,7 +3836,7 @@ var require_fast_uri = __commonJS({
         }
         const schemeHandler = getSchemeHandler(options.scheme || parsed.scheme);
         if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport)) {
-          if (parsed.host && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP2 === false && nonSimpleDomain(parsed.host)) {
+          if (parsed.host && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP3 === false && nonSimpleDomain(parsed.host)) {
             try {
               parsed.host = URL.domainToASCII(parsed.host.toLowerCase());
             } catch (e) {
@@ -3850,7 +3850,7 @@ var require_fast_uri = __commonJS({
               parsed.scheme = unescape(parsed.scheme);
             }
             if (parsed.host !== void 0) {
-              parsed.host = reescapeHostDelimiters(unescape(parsed.host), isIP2);
+              parsed.host = reescapeHostDelimiters(unescape(parsed.host), isIP3);
             }
           }
           if (parsed.path) {
@@ -10566,14 +10566,14 @@ var require_websocket_server = __commonJS({
 });
 
 // src/server.ts
-var import_node_child_process2 = require("node:child_process");
+var import_node_child_process3 = require("node:child_process");
 var import_node_crypto2 = require("node:crypto");
-var import_promises = require("node:dns/promises");
-var import_promises2 = require("node:fs/promises");
-var import_node_net = require("node:net");
-var import_node_os3 = require("node:os");
+var import_promises2 = require("node:dns/promises");
+var import_promises3 = require("node:fs/promises");
+var import_node_net2 = require("node:net");
+var import_node_os4 = require("node:os");
 var import_node_util = require("node:util");
-var import_node_path4 = require("node:path");
+var import_node_path5 = require("node:path");
 
 // node_modules/zod/v3/external.js
 var external_exports = {};
@@ -25533,16 +25533,466 @@ function runBroker() {
   blog(`broker started (protocol v${BROKER_PROTOCOL_VERSION}, pid ${process.pid}).`);
 }
 
-// src/project-root.ts
+// src/capture.ts
+var import_node_child_process2 = require("node:child_process");
+var import_promises = require("node:dns/promises");
 var import_node_fs3 = require("node:fs");
+var import_node_net = require("node:net");
+var import_node_os3 = require("node:os");
 var import_node_path3 = require("node:path");
+var BROWSER_NAMES = "Google Chrome, Microsoft Edge or Brave";
+function macAndWindowsCandidates() {
+  if (process.platform === "darwin") {
+    return [
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium"
+    ];
+  }
+  if (process.platform === "win32") {
+    const roots = [process.env["PROGRAMFILES"], process.env["PROGRAMFILES(X86)"], process.env["LOCALAPPDATA"]];
+    const rel = [
+      "Google\\Chrome\\Application\\chrome.exe",
+      "Microsoft\\Edge\\Application\\msedge.exe",
+      "BraveSoftware\\Brave-Browser\\Application\\brave.exe"
+    ];
+    return roots.filter((r) => Boolean(r)).flatMap((r) => rel.map((p) => (0, import_node_path3.join)(r, p)));
+  }
+  const names = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"];
+  const dirs = (process.env.PATH ?? "").split(import_node_path3.delimiter).filter(Boolean);
+  return names.flatMap((n) => dirs.map((d) => (0, import_node_path3.join)(d, n)));
+}
+function findBrowser() {
+  const override = process.env.DESIGNAGENT_BROWSER;
+  if (override) return (0, import_node_fs3.existsSync)(override) ? override : null;
+  return macAndWindowsCandidates().find((p) => (0, import_node_fs3.existsSync)(p)) ?? null;
+}
+var SERIALIZE = `(async () => {
+  // Image inlining: each fetch times out, a few run at once, the whole phase has a deadline,
+  // and only real images count against the budget (fonts and misses don't).
+  const MAX_IMAGES = 60, MAX_BYTES = 4 * 1024 * 1024, MAX_TOTAL = 20 * 1024 * 1024;
+  const PHASE_END = Date.now() + 10000;
+  let images = 0, total = 0;
+  const cache = new Map();
+  const abs = (u, base) => { try { return new URL(u, base).href; } catch { return u; } };
+  const fetchImage = async (url) => {
+    if (!/^https?:/i.test(url)) return null;
+    if (images >= MAX_IMAGES || total >= MAX_TOTAL || Date.now() > PHASE_END) return null;
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(Math.max(500, Math.min(3000, PHASE_END - Date.now()))) });
+      const type = res.headers.get('content-type') || '';
+      if (!res.ok || !type.startsWith('image/')) return null;
+      const blob = await res.blob();
+      if (blob.size > MAX_BYTES || total + blob.size > MAX_TOTAL || images >= MAX_IMAGES) return null;
+      images++; total += blob.size;
+      return await new Promise((resolve) => { const r = new FileReader(); r.onload = () => resolve(r.result); r.onerror = () => resolve(null); r.readAsDataURL(blob); });
+    } catch { return null; }
+  };
+  const toDataUrl = (url) => { if (!cache.has(url)) cache.set(url, fetchImage(url)); return cache.get(url); };
+  const inlineAll = async (urls) => {
+    const list = Array.from(new Set(urls));
+    let next = 0;
+    const worker = async () => { while (next < list.length) { await toDataUrl(list[next++]); } };
+    await Promise.all(Array.from({ length: 6 }, worker));
+  };
+  const URL_RE = /url\\((['"]?)(?!data:|#|about:)([^'")]+)\\1\\)/g;
+  const absolutize = (text, base) => text.replace(URL_RE, (m, q, u) => 'url("' + abs(u.trim(), base) + '")');
+
+  // Viewport heights would balloon in the importer's tall render frame: freeze vh to px,
+  // in declaration values only (Tailwind class names contain "vh" too).
+  const vh = window.innerHeight / 100;
+  const freeze = (v) => v.replace(/(-?\\d*\\.?\\d+)(d|s|l)?vh\\b/g, (m, n) => (parseFloat(n) * vh).toFixed(2) + 'px');
+  const walk = (rules) => { for (const r of Array.from(rules)) {
+    if (r.style) for (let i = 0; i < r.style.length; i++) { const p = r.style[i]; const v = r.style.getPropertyValue(p); if (/vh\\b/.test(v)) r.style.setProperty(p, freeze(v), r.style.getPropertyPriority(p)); }
+    if (r.cssRules) walk(r.cssRules);
+  } };
+  let css = '';
+  for (const sheet of Array.from(document.styleSheets)) {
+    const base = sheet.href || location.href;
+    let text = '';
+    try { walk(sheet.cssRules); text = Array.from(sheet.cssRules).map((r) => r.cssText).join('\\n'); }
+    catch { try { text = await (await fetch(sheet.href, { signal: AbortSignal.timeout(3000) })).text(); } catch {} }
+    text = absolutize(text, base);
+    const media = sheet.media && sheet.media.mediaText;
+    if (media && media !== 'all') text = '@media ' + media + '{' + text + '}';
+    css += text + '\\n';
+  }
+  // Keep @font-face: frameworks ship metric-matched fallbacks (next/font's "Geist Fallback" is
+  // local Arial resized to Geist's metrics), so text measures right even when the web font can't load.
+  // Its src urls are not images, so they're left out of inlining.
+  const cssForImages = css.replace(/@font-face\\s*{[^}]*}/g, '');
+  const cssUrls = Array.from(cssForImages.matchAll(/url\\("(https?:[^"]+)"\\)/g)).map((m) => m[1]);
+  // The importer measures synchronously, so anything mid-animation would read as invisible;
+  // and html/body heights must not resolve against its 4000px render frame.
+  css += '*,*::before,*::after{animation:none!important;transition:none!important}\\nhtml,body{height:auto!important}\\n';
+
+  // Mark live elements we need to rewrite in the clone (same document order there).
+  const liveAll = Array.from(document.querySelectorAll('*'));
+  liveAll.forEach((el, i) => {
+    const cs = getComputedStyle(el);
+    if (cs.position === 'fixed') {
+      const r = el.getBoundingClientRect();
+      el.setAttribute('data-da-fixed', Math.round(r.top) + ',' + Math.round(r.left) + ',' + Math.round(r.width));
+    }
+  });
+  const live = Array.from(document.querySelectorAll('img'));
+  const clone = document.documentElement.cloneNode(true);
+
+  // Inline style attributes: freeze vh and absolutize url() like stylesheet rules.
+  const styled = Array.from(clone.querySelectorAll('[style]'));
+  for (const el of styled) {
+    const v = el.getAttribute('style') || '';
+    el.setAttribute('style', absolutize(freeze(v), location.href));
+  }
+  const inlineUrls = styled.flatMap((el) => Array.from((el.getAttribute('style') || '').matchAll(/url\\("(https?:[^"]+)"\\)/g)).map((m) => m[1]));
+
+  // Fixed elements become absolute at their scroll-0 spot, so a bottom banner doesn't land at
+  // the bottom of the importer's 4000px frame.
+  clone.querySelectorAll('[data-da-fixed]').forEach((el) => {
+    const [top, left, width] = (el.getAttribute('data-da-fixed') || '0,0,0').split(',');
+    el.removeAttribute('data-da-fixed');
+    el.setAttribute('style', (el.getAttribute('style') || '') + ';position:absolute;top:' + top + 'px;left:' + left + 'px;width:' + width + 'px;bottom:auto;right:auto');
+  });
+  document.querySelectorAll('[data-da-fixed]').forEach((el) => el.removeAttribute('data-da-fixed'));
+
+  // <img> first, so a page full of CSS images can't starve the visible ones.
+  const imgs = Array.from(clone.querySelectorAll('img'));
+  const imgSrcs = imgs.map((img, i) => live[i] && (live[i].currentSrc || live[i].src)).filter(Boolean);
+  await inlineAll(imgSrcs);
+  await inlineAll(inlineUrls.concat(cssUrls));
+  for (let i = 0; i < imgs.length; i++) {
+    const img = imgs[i];
+    const src = live[i] && (live[i].currentSrc || live[i].src);
+    img.removeAttribute('srcset'); img.removeAttribute('loading'); img.removeAttribute('sizes');
+    if (!src) continue;
+    img.setAttribute('src', (await toDataUrl(src)) || src);
+  }
+  const swap = async (text) => {
+    for (const u of Array.from(new Set(Array.from(text.matchAll(/url\\("(https?:[^"]+)"\\)/g)).map((m) => m[1])))) {
+      const d = await toDataUrl(u);
+      if (d) text = text.split('url("' + u + '")').join('url("' + d + '")');
+    }
+    return text;
+  };
+  for (const el of styled) el.setAttribute('style', await swap(el.getAttribute('style') || ''));
+  // Only the image part of the stylesheet is swapped; @font-face src urls stay as they are.
+  css = await swap(css);
+
+  clone.querySelectorAll('picture source').forEach((n) => n.remove());
+  clone.querySelectorAll('script,noscript,template,style,link').forEach((n) => n.remove());
+  // A collapsed <details> keeps only its summary.
+  clone.querySelectorAll('details:not([open])').forEach((d) => Array.from(d.children).forEach((c) => { if (c.tagName !== 'SUMMARY') c.remove(); }));
+  // The importer starts below <body>: carry the body's background and padding on a wrapper frame.
+  const cb = clone.querySelector('body');
+  if (cb) {
+    const bs = getComputedStyle(document.body);
+    const wrap = document.createElement('div');
+    wrap.setAttribute('data-name', 'Page');
+    const layout = bs.display === 'flex' ? 'display:flex;flex-direction:' + bs.flexDirection : 'display:block';
+    wrap.setAttribute('style', 'position:relative;background-color:' + bs.backgroundColor + ';padding:' + bs.padding + ';min-height:' + window.innerHeight + 'px;' + layout + ';color:' + bs.color + ';font-family:' + bs.fontFamily);
+    while (cb.firstChild) wrap.appendChild(cb.firstChild);
+    cb.appendChild(wrap);
+  }
+  const style = document.createElement('style');
+  style.textContent = css + 'html,body{margin:0!important;padding:0!important}';
+  (clone.querySelector('head') || clone).appendChild(style);
+  return JSON.stringify({ html: '<!doctype html>' + clone.outerHTML, title: document.title, height: document.documentElement.scrollHeight });
+})()`;
+var SETTLE = `(async () => {
+  try { await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 3000))]); } catch {}
+  const step = innerHeight * 0.8;
+  const end = Math.min(document.documentElement.scrollHeight, 20000);
+  for (let y = 0; y < end; y += step) { scrollTo(0, y); await new Promise((r) => setTimeout(r, 100)); }
+  scrollTo(0, 0);
+  await new Promise((r) => setTimeout(r, 600));
+})()`;
+var Cdp = class {
+  constructor(ws) {
+    this.ws = ws;
+    this.seq = 0;
+    this.pending = /* @__PURE__ */ new Map();
+    this.listeners = [];
+    this.handlers = /* @__PURE__ */ new Map();
+    ws.on("message", (data) => {
+      let msg;
+      try {
+        msg = JSON.parse(String(data));
+      } catch {
+        return;
+      }
+      if (msg.id !== void 0) {
+        const p = this.pending.get(msg.id);
+        if (!p) return;
+        this.pending.delete(msg.id);
+        if (msg.error) p.reject(new Error(msg.error.message));
+        else p.resolve(msg.result);
+      } else if (msg.method) {
+        this.handlers.get(msg.method)?.(msg.params ?? {}, msg.sessionId);
+        this.listeners = this.listeners.filter((l) => {
+          if (l.method !== msg.method) return true;
+          l.resolve();
+          return false;
+        });
+      }
+    });
+    ws.on("close", () => {
+      for (const p of this.pending.values()) p.reject(new Error("The browser closed unexpectedly."));
+      this.pending.clear();
+    });
+  }
+  on(method, handler) {
+    this.handlers.set(method, handler);
+  }
+  send(method, params = {}, sessionId) {
+    return new Promise((resolve4, reject) => {
+      const id = ++this.seq;
+      this.pending.set(id, { resolve: resolve4, reject });
+      this.ws.send(JSON.stringify({ id, method, params, sessionId }));
+    });
+  }
+  once(method) {
+    return new Promise((resolve4) => this.listeners.push({ method, resolve: resolve4 }));
+  }
+};
+function waitForDevtools(chrome) {
+  return new Promise((resolve4, reject) => {
+    let buf = "";
+    const timer = setTimeout(() => reject(new Error("The browser did not start within 15s.")), 15e3);
+    chrome.stderr?.on("data", (d) => {
+      buf += d.toString();
+      const m = buf.match(/DevTools listening on (ws:\/\/\S+)/);
+      if (m?.[1]) {
+        clearTimeout(timer);
+        resolve4(m[1]);
+      }
+    });
+    chrome.once("exit", () => {
+      clearTimeout(timer);
+      reject(new Error("The browser exited before it was ready."));
+    });
+    chrome.once("error", (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+  });
+}
+function classifyIPv4(ip) {
+  const o = ip.split(".").map(Number);
+  const [a = 0, b = 0] = o;
+  if (a === 0 || a === 169 && b === 254) return "blocked";
+  if (a === 127 || a === 10 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168 || a === 100 && b >= 64 && b <= 127) {
+    return "private";
+  }
+  return "public";
+}
+function classifyAddress(address) {
+  const ip = address.replace(/^\[|\]$/g, "").toLowerCase();
+  const family = (0, import_node_net.isIP)(ip);
+  if (family === 4) return classifyIPv4(ip);
+  if (family !== 6) return "blocked";
+  const dotted = /^(?:::ffff:|64:ff9b::)(\d+\.\d+\.\d+\.\d+)$/.exec(ip);
+  if (dotted?.[1]) return classifyIPv4(dotted[1]);
+  const hex = /^(?:::ffff:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip);
+  if (hex?.[1] && hex[2]) {
+    const hi = parseInt(hex[1], 16);
+    const lo = parseInt(hex[2], 16);
+    return classifyIPv4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+  }
+  if (ip === "::") return "blocked";
+  if (/^fe[89ab][0-9a-f]?:/.test(ip)) return "blocked";
+  if (ip === "::1" || /^f[cd][0-9a-f]{0,2}:/.test(ip)) return "private";
+  return "public";
+}
+async function classifyHost(hostname2) {
+  const host = hostname2.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  if (/^metadata(\.google)?\.internal$/.test(host)) return "blocked";
+  if ((0, import_node_net.isIP)(host)) return classifyAddress(host);
+  let addrs;
+  try {
+    addrs = await (0, import_promises.lookup)(host, { all: true });
+  } catch {
+    return "unresolved";
+  }
+  const classes = addrs.map((a) => classifyAddress(a.address));
+  if (classes.length === 0) return "unresolved";
+  if (classes.includes("blocked")) return "blocked";
+  if (classes.includes("private")) return "private";
+  return "public";
+}
+async function assertCapturableUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`Not a valid URL: ${raw}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Only http:// and https:// pages can be captured, not ${parsed.protocol}`);
+  }
+  const cls = await classifyHost(parsed.hostname);
+  if (cls === "blocked") {
+    throw new Error(`Refusing to capture ${raw}: link-local, metadata or unspecified address.`);
+  }
+  return cls;
+}
+async function requestAllowed(rawUrl, origin, hostCache) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol === "data:" || parsed.protocol === "blob:") return true;
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+    return false;
+  }
+  let pending2 = hostCache.get(parsed.hostname);
+  if (!pending2) {
+    pending2 = classifyHost(parsed.hostname);
+    hostCache.set(parsed.hostname, pending2);
+  }
+  const cls = await pending2;
+  if (cls === "blocked") return false;
+  if (origin === "public" && cls !== "public") return false;
+  return true;
+}
+var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function capturePage(url, opts) {
+  const checked = await assertCapturableUrl(url);
+  const origin = checked === "unresolved" ? "public" : checked;
+  const browser = findBrowser();
+  if (!browser) {
+    throw new Error(`Capturing a URL needs ${BROWSER_NAMES} installed (or DESIGNAGENT_BROWSER pointing at one).`);
+  }
+  const width = Math.round(opts.width);
+  const height = Math.round(opts.height ?? 800);
+  const profile = (0, import_node_fs3.mkdtempSync)((0, import_node_path3.join)((0, import_node_os3.tmpdir)(), "da-capture-"));
+  let chrome = null;
+  let ws = null;
+  let timer;
+  const work = async () => {
+    chrome = (0, import_node_child_process2.spawn)(
+      browser,
+      [
+        "--headless=new",
+        "--remote-debugging-port=0",
+        `--user-data-dir=${profile}`,
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--hide-scrollbars",
+        "--mute-audio",
+        `--window-size=${width},${height}`,
+        "about:blank"
+      ],
+      // Own process group (POSIX), so cleanup can take Chrome's helper processes down with it.
+      { stdio: ["ignore", "ignore", "pipe"], detached: process.platform !== "win32" }
+    );
+    const wsUrl = await waitForDevtools(chrome);
+    const socket = new import_websocket.default(wsUrl, { perMessageDeflate: false, maxPayload: 256 * 1024 * 1024 });
+    ws = socket;
+    await new Promise((resolve4, reject) => {
+      socket.once("open", () => resolve4());
+      socket.once("error", reject);
+    });
+    const cdp = new Cdp(socket);
+    const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
+    const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
+    const s = (m, p = {}) => cdp.send(m, p, sessionId);
+    const hostCache = /* @__PURE__ */ new Map();
+    cdp.on("Fetch.requestPaused", (params, sid) => {
+      const requestId = String(params.requestId);
+      const reqUrl = String(params.request?.url ?? "");
+      void requestAllowed(reqUrl, origin, hostCache).then(
+        (allowed) => allowed ? cdp.send("Fetch.continueRequest", { requestId }, sid) : cdp.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, sid)
+      ).catch(() => void 0);
+    });
+    await s("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
+    let violation = null;
+    cdp.on("Network.responseReceived", (params) => {
+      const ip = String(params.response?.remoteIPAddress ?? "");
+      if (!ip) return;
+      const cls = classifyAddress(ip);
+      if (cls === "blocked" || origin === "public" && cls !== "public") {
+        violation ??= `${String(params.response.url ?? "")} (${ip})`;
+      }
+    });
+    await s("Network.enable");
+    await s("Page.enable");
+    await s("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 600 });
+    await s("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    const loaded = cdp.once("Page.loadEventFired");
+    const nav = await s("Page.navigate", { url });
+    if (nav.errorText) {
+      throw new Error(`Could not load ${url}: ${nav.errorText}`);
+    }
+    await Promise.race([loaded, sleep(15e3)]);
+    await s("Runtime.evaluate", { expression: SETTLE, awaitPromise: true });
+    const landed = await s("Runtime.evaluate", { expression: "location.href", returnByValue: true });
+    if (!landed.result.value || !await requestAllowed(landed.result.value, origin, hostCache)) {
+      throw new Error(`Refusing to capture ${url}: it ended up on ${landed.result.value ?? "an unknown page"}.`);
+    }
+    const res = await s("Runtime.evaluate", {
+      expression: SERIALIZE,
+      awaitPromise: true,
+      returnByValue: true
+    });
+    if (violation) {
+      throw new Error(`Refusing to capture ${url}: it reached a disallowed address, ${violation}.`);
+    }
+    if (!res.result.value) {
+      throw new Error(`Could not read ${url}: ${res.exceptionDetails?.text ?? "the page returned nothing"}`);
+    }
+    return JSON.parse(res.result.value);
+  };
+  try {
+    const limit = opts.timeoutMs ?? 3e4;
+    return await Promise.race([
+      work(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Capturing ${url} took longer than ${limit / 1e3}s.`)), limit);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    try {
+      ws?.terminate();
+    } catch {
+    }
+    const proc = chrome;
+    if (proc?.pid) {
+      const killGroup = (signal) => {
+        try {
+          if (process.platform === "win32") proc.kill(signal);
+          else process.kill(-proc.pid, signal);
+        } catch {
+        }
+      };
+      if (proc.exitCode === null) {
+        const exited = new Promise((r) => proc.once("exit", () => r()));
+        killGroup("SIGTERM");
+        await Promise.race([exited, sleep(3e3)]);
+      }
+      killGroup("SIGKILL");
+    }
+    try {
+      (0, import_node_fs3.rmSync)(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    } catch {
+    }
+  }
+}
+
+// src/project-root.ts
+var import_node_fs4 = require("node:fs");
+var import_node_path4 = require("node:path");
 function findGitRoot(start) {
-  let dir = (0, import_node_path3.resolve)(start);
+  let dir = (0, import_node_path4.resolve)(start);
   for (; ; ) {
-    if ((0, import_node_fs3.existsSync)((0, import_node_path3.resolve)(dir, ".git"))) {
+    if ((0, import_node_fs4.existsSync)((0, import_node_path4.resolve)(dir, ".git"))) {
       return dir;
     }
-    const parent = (0, import_node_path3.dirname)(dir);
+    const parent = (0, import_node_path4.dirname)(dir);
     if (parent === dir) {
       return null;
     }
@@ -25552,22 +26002,22 @@ function findGitRoot(start) {
 function resolveProjectRoot(opts) {
   const override = opts.projectDirEnv?.trim();
   if (override) {
-    return (0, import_node_path3.resolve)(override);
+    return (0, import_node_path4.resolve)(override);
   }
   const workspace = opts.claudeProjectDir?.trim();
   if (workspace) {
-    return (0, import_node_path3.resolve)(workspace);
+    return (0, import_node_path4.resolve)(workspace);
   }
   const gitRoot = (opts.gitRootOf ?? findGitRoot)(opts.cwd);
   if (gitRoot) {
-    return (0, import_node_path3.resolve)(gitRoot);
+    return (0, import_node_path4.resolve)(gitRoot);
   }
-  return (0, import_node_path3.resolve)(opts.cwd);
+  return (0, import_node_path4.resolve)(opts.cwd);
 }
 function deriveProjectLabel(root) {
-  const parts = (0, import_node_path3.resolve)(root).split(import_node_path3.sep).filter(Boolean);
+  const parts = (0, import_node_path4.resolve)(root).split(import_node_path4.sep).filter(Boolean);
   if (parts.length === 0) {
-    return (0, import_node_path3.resolve)(root);
+    return (0, import_node_path4.resolve)(root);
   }
   return parts.slice(-2).join("/");
 }
@@ -25576,6 +26026,7 @@ function deriveProjectLabel(root) {
 var IS_BROKER = process.argv.includes("--broker");
 var PORT2 = Number(process.env.DESIGNAGENT_BRIDGE_PORT ?? 3790);
 var REQUEST_TIMEOUT_MS = 2e4;
+var SCREENSHOT_TIMEOUT_MS = 12e4;
 var SERVER_INSTANCE_ID = (0, import_node_crypto2.randomUUID)();
 function log(...args) {
   console.error("[designagent-mcp]", ...args);
@@ -25593,7 +26044,7 @@ function spawnBrokerIfStale() {
   }
   lastSpawnAt = now;
   try {
-    const child = (0, import_node_child_process2.spawn)(process.execPath, [__filename, "--broker"], {
+    const child = (0, import_node_child_process3.spawn)(process.execPath, [__filename, "--broker"], {
       detached: true,
       stdio: "ignore",
       env: process.env
@@ -25800,14 +26251,14 @@ function countBatchOps(result) {
 var telemetryId;
 async function getTelemetryId() {
   if (!telemetryId) {
-    const idFile = (0, import_node_path4.join)((0, import_node_os3.homedir)(), ".designagent-id");
-    telemetryId = await (0, import_promises2.readFile)(idFile, "utf8").then(
+    const idFile = (0, import_node_path5.join)((0, import_node_os4.homedir)(), ".designagent-id");
+    telemetryId = await (0, import_promises3.readFile)(idFile, "utf8").then(
       (raw) => raw.trim() || void 0,
       () => void 0
     );
     if (!telemetryId) {
       telemetryId = (0, import_node_crypto2.randomUUID)();
-      await (0, import_promises2.writeFile)(idFile, telemetryId).catch(() => {
+      await (0, import_promises3.writeFile)(idFile, telemetryId).catch(() => {
       });
     }
   }
@@ -25817,7 +26268,7 @@ var pluginVersion;
 async function getPluginVersion() {
   if (!pluginVersion) {
     try {
-      const raw = await (0, import_promises2.readFile)((0, import_node_path4.resolve)(__dirname, "../.claude-plugin/plugin.json"), "utf8");
+      const raw = await (0, import_promises3.readFile)((0, import_node_path5.resolve)(__dirname, "../.claude-plugin/plugin.json"), "utf8");
       pluginVersion = JSON.parse(raw).version || "0.0.0";
     } catch {
       pluginVersion = "0.0.0";
@@ -25867,7 +26318,7 @@ async function run(command, params = {}, label) {
 }
 var MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 var MAX_IMAGE_PX = 4096;
-var execFileAsync = (0, import_node_util.promisify)(import_node_child_process2.execFile);
+var execFileAsync = (0, import_node_util.promisify)(import_node_child_process3.execFile);
 function sniffImage(buf) {
   if (buf.length >= 24 && buf.readUInt32BE(0) === 2303741511) {
     return { format: "png", width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
@@ -25914,18 +26365,18 @@ async function convertWithSips(buf) {
   if (process.platform !== "darwin") {
     return null;
   }
-  const src = (0, import_node_path4.join)((0, import_node_os3.tmpdir)(), `designagent-img-${(0, import_node_crypto2.randomUUID)()}`);
+  const src = (0, import_node_path5.join)((0, import_node_os4.tmpdir)(), `designagent-img-${(0, import_node_crypto2.randomUUID)()}`);
   const out = `${src}.png`;
   try {
-    await (0, import_promises2.writeFile)(src, buf);
+    await (0, import_promises3.writeFile)(src, buf);
     await execFileAsync("sips", ["-s", "format", "png", "-Z", String(MAX_IMAGE_PX), src, "--out", out]);
-    return await (0, import_promises2.readFile)(out);
+    return await (0, import_promises3.readFile)(out);
   } catch {
     return null;
   } finally {
-    await (0, import_promises2.rm)(src, { force: true }).catch(() => {
+    await (0, import_promises3.rm)(src, { force: true }).catch(() => {
     });
-    await (0, import_promises2.rm)(out, { force: true }).catch(() => {
+    await (0, import_promises3.rm)(out, { force: true }).catch(() => {
     });
   }
 }
@@ -25962,7 +26413,7 @@ async function loadImageBase64(args) {
     const m = /^data:[^;]+;base64,(.+)$/.exec(args.data);
     buf = Buffer.from(m ? m[1] : args.data, "base64");
   } else if (args.path) {
-    buf = await (0, import_promises2.readFile)(args.path);
+    buf = await (0, import_promises3.readFile)(args.path);
   } else if (args.url) {
     const res = await fetch(args.url);
     if (!res.ok) {
@@ -25987,32 +26438,32 @@ var PROJECT_ROOT = resolveProjectRoot({
 });
 var PROJECT_LABEL = deriveProjectLabel(PROJECT_ROOT);
 function resolveInProject(path) {
-  const abs = (0, import_node_path4.resolve)(PROJECT_ROOT, path);
-  const rel = (0, import_node_path4.relative)(PROJECT_ROOT, abs);
-  if (rel.startsWith("..") || (0, import_node_path4.isAbsolute)(rel)) {
+  const abs = (0, import_node_path5.resolve)(PROJECT_ROOT, path);
+  const rel = (0, import_node_path5.relative)(PROJECT_ROOT, abs);
+  if (rel.startsWith("..") || (0, import_node_path5.isAbsolute)(rel)) {
     throw new Error("Path is outside the project directory.");
   }
   return abs;
 }
-var READABLE_ROOTS = [PROJECT_ROOT, (0, import_node_os3.tmpdir)(), "/tmp", "/private/tmp"].map((r) => (0, import_node_path4.resolve)(r));
+var READABLE_ROOTS = [PROJECT_ROOT, (0, import_node_os4.tmpdir)(), "/tmp", "/private/tmp"].map((r) => (0, import_node_path5.resolve)(r));
 function isReadable(abs) {
   return READABLE_ROOTS.some((root) => {
-    const rel = (0, import_node_path4.relative)(root, abs);
-    return rel === "" || !rel.startsWith("..") && !(0, import_node_path4.isAbsolute)(rel);
+    const rel = (0, import_node_path5.relative)(root, abs);
+    return rel === "" || !rel.startsWith("..") && !(0, import_node_path5.isAbsolute)(rel);
   });
 }
 function resolveReadable(path) {
-  const abs = (0, import_node_path4.resolve)(PROJECT_ROOT, path);
+  const abs = (0, import_node_path5.resolve)(PROJECT_ROOT, path);
   if (!isReadable(abs)) {
     throw new Error("Path is outside the project directory (or the OS temp folder).");
   }
   return abs;
 }
 async function readHtmlFile(path) {
-  return (0, import_promises2.readFile)(resolveReadable(path), "utf8");
+  return (0, import_promises3.readFile)(resolveReadable(path), "utf8");
 }
 function isPrivateAddress(ip) {
-  const family = (0, import_node_net.isIP)(ip);
+  const family = (0, import_node_net2.isIP)(ip);
   if (family === 4) {
     const o = ip.split(".").map(Number);
     if (o[0] === 127 || o[0] === 10 || o[0] === 0) return true;
@@ -26038,7 +26489,7 @@ async function assertPublicUrl(rawUrl) {
     throw new Error("Blocked URL scheme");
   }
   const host = url.hostname.toLowerCase().replace(/\.$/, "");
-  const addrs = await (0, import_promises.lookup)(host, { all: true });
+  const addrs = await (0, import_promises2.lookup)(host, { all: true });
   if (addrs.length === 0 || addrs.some((a) => isPrivateAddress(a.address))) {
     throw new Error("Blocked non-public address");
   }
@@ -26084,7 +26535,7 @@ var LOCAL_ASSET_MIME = {
   ".svg": "image/svg+xml"
 };
 async function inlineLocalAssets(html, htmlPath) {
-  const baseDir = (0, import_node_path4.dirname)(resolveReadable(htmlPath));
+  const baseDir = (0, import_node_path5.dirname)(resolveReadable(htmlPath));
   const refs = /* @__PURE__ */ new Set();
   for (const m of html.matchAll(/<img\b[^>]*\bsrc=["']([^"']+)["']/gi)) refs.add(m[1]);
   for (const m of html.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/gi)) refs.add(m[1]);
@@ -26094,12 +26545,12 @@ async function inlineLocalAssets(html, htmlPath) {
     if (budget <= 0) break;
     if (/^(https?:|data:|blob:|#)/i.test(ref)) continue;
     const clean = ref.split(/[?#]/)[0] ?? "";
-    const mime = LOCAL_ASSET_MIME[(0, import_node_path4.extname)(clean).toLowerCase()];
+    const mime = LOCAL_ASSET_MIME[(0, import_node_path5.extname)(clean).toLowerCase()];
     if (!mime) continue;
     try {
-      const abs = (0, import_node_path4.resolve)(baseDir, clean);
+      const abs = (0, import_node_path5.resolve)(baseDir, clean);
       if (!isReadable(abs)) continue;
-      const buf = await (0, import_promises2.readFile)(abs);
+      const buf = await (0, import_promises3.readFile)(abs);
       if (buf.length > MAX_IMAGE_BYTES) continue;
       result = result.split(ref).join(`data:${mime};base64,${buf.toString("base64")}`);
       budget -= 1;
@@ -26124,26 +26575,26 @@ async function listHtmlFiles() {
     if (results.length >= 100 || depth > 6) return;
     let entries;
     try {
-      entries = await (0, import_promises2.readdir)(dir, { withFileTypes: true });
+      entries = await (0, import_promises3.readdir)(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const entry of entries) {
       if (results.length >= 100) break;
-      const full = (0, import_node_path4.resolve)(dir, entry.name);
+      const full = (0, import_node_path5.resolve)(dir, entry.name);
       if (entry.isDirectory()) {
         if (IGNORED_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
         await walk(full, depth + 1);
       } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".html")) {
         let size = 0;
         try {
-          size = (await (0, import_promises2.stat)(full)).size;
+          size = (await (0, import_promises3.stat)(full)).size;
         } catch {
         }
         results.push({
-          path: (0, import_node_path4.relative)(PROJECT_ROOT, full),
+          path: (0, import_node_path5.relative)(PROJECT_ROOT, full),
           name: entry.name,
-          dir: (0, import_node_path4.relative)(PROJECT_ROOT, dir) || ".",
+          dir: (0, import_node_path5.relative)(PROJECT_ROOT, dir) || ".",
           size
         });
       }
@@ -26168,7 +26619,7 @@ async function handleServerRequest(command, params) {
     case "check_design_md": {
       const path = String(params.path ?? "DESIGN.md");
       try {
-        const content = await (0, import_promises2.readFile)(resolveInProject(path), "utf8");
+        const content = await (0, import_promises3.readFile)(resolveInProject(path), "utf8");
         return { exists: true, root: PROJECT_ROOT, path, content };
       } catch {
         return { exists: false, root: PROJECT_ROOT, path };
@@ -26178,7 +26629,7 @@ async function handleServerRequest(command, params) {
       const path = String(params.path ?? "DESIGN.md");
       const content = String(params.content ?? "");
       const abs = resolveInProject(path);
-      await (0, import_promises2.writeFile)(abs, content, "utf8");
+      await (0, import_promises3.writeFile)(abs, content, "utf8");
       return { ok: true, root: PROJECT_ROOT, path, bytes: Buffer.byteLength(content, "utf8") };
     }
     default:
@@ -26713,14 +27164,14 @@ server.registerTool(
       if (process.platform !== "darwin") {
         throw new Error("capture_simulator needs macOS with Xcode command-line tools.");
       }
-      const file = (0, import_node_path4.join)((0, import_node_os3.tmpdir)(), `designagent-sim-${(0, import_node_crypto2.randomUUID)()}.png`);
+      const file = (0, import_node_path5.join)((0, import_node_os4.tmpdir)(), `designagent-sim-${(0, import_node_crypto2.randomUUID)()}.png`);
       await execFileAsync("xcrun", ["simctl", "io", args.device ?? "booted", "screenshot", file]);
-      let buf = await (0, import_promises2.readFile)(file);
+      let buf = await (0, import_promises3.readFile)(file);
       const pxW = buf.readUInt32BE(16);
       const pxH = buf.readUInt32BE(20);
       if (buf.length > MAX_IMAGE_BYTES) {
         await execFileAsync("sips", ["-Z", String(Math.round(Math.max(pxW, pxH) / 2)), file]);
-        buf = await (0, import_promises2.readFile)(file);
+        buf = await (0, import_promises3.readFile)(file);
         if (buf.length > MAX_IMAGE_BYTES) {
           throw new Error(`Screenshot is ${(buf.length / 1024 / 1024).toFixed(1)} MB even at half size; max is 4 MB.`);
         }
@@ -26758,7 +27209,7 @@ server.registerTool(
   },
   async (args) => {
     try {
-      const svg = args.svg ?? (args.path ? await (0, import_promises2.readFile)(resolveReadable(args.path), "utf8") : "");
+      const svg = args.svg ?? (args.path ? await (0, import_promises3.readFile)(resolveReadable(args.path), "utf8") : "");
       if (!svg) return fail(new Error('Provide "svg" or "path".'));
       return run("place_svg", { ...args, svg });
     } catch (error2) {
@@ -26999,7 +27450,10 @@ server.registerTool(
         return {
           content: [
             { type: "text", text: JSON.stringify(rest) },
-            { type: "text", text: `${image.name ?? "node"} \u2014 ${Math.round(image.width ?? 0)}\xD7${Math.round(image.height ?? 0)}` },
+            {
+              type: "text",
+              text: `${image.name ?? "node"} \u2014 ${Math.round(image.width ?? 0)}\xD7${Math.round(image.height ?? 0)}` + (image.stillPainting ? " (still painting; take another screenshot shortly)" : "")
+            },
             { type: "image", data: image.base64, mimeType: image.mimeType }
           ]
         };
@@ -27013,13 +27467,60 @@ server.registerTool(
     }
   }
 );
+async function captureUrlToDesign(args) {
+  const url = String(args.url);
+  if (!/^https?:\/\//i.test(url)) {
+    return fail(new Error('"url" must start with http:// or https://.'));
+  }
+  const widths = args.widths ?? [args.width ?? 1280];
+  if (args.replaceId && widths.length > 1) {
+    return fail(new Error('"replaceId" can only replace one frame: pass a single width.'));
+  }
+  countToolCall("html_to_design_url");
+  const frames = [];
+  for (const [i, width] of widths.entries()) {
+    let capture;
+    try {
+      capture = await capturePage(url, { width });
+    } catch (error2) {
+      countToolCall("html_to_design_url_pre");
+      if (frames.length === 0) return fail(error2);
+      return ok({ frames, error: `Stopped at width ${width}: ${error2 instanceof Error ? error2.message : String(error2)}` });
+    }
+    const html = await inlineExternalImages(capture.html);
+    const first = i === 0;
+    const result = await callPlugin(
+      "html_to_design",
+      {
+        html,
+        width,
+        x: first ? args.x : void 0,
+        y: first ? args.y : void 0,
+        parentId: args.parentId,
+        replaceId: args.replaceId,
+        useDesignSystem: args.useDesignSystem
+      },
+      void 0,
+      "html_to_design"
+    );
+    if (widths.length === 1) {
+      return ok(result);
+    }
+    const name = `${capture.title.trim() || url} \u2014 ${width}`;
+    await callPlugin("rename", { nodeId: result.id, name }, void 0, "html_to_design").catch(() => void 0);
+    frames.push({ width, id: result.id, name });
+  }
+  return ok({ frames, rendering: true });
+}
 server.registerTool(
   "html_to_design",
   {
-    description: "Render HTML into Figma as real layers (frames, text, rectangles, images). Provide `html` directly OR a `path` to an .html file in the project or in temp space (your scratchpad / the OS temp dir are fine \u2014 no need to copy into the project). With `path`, relative image paths (`<img src>`, CSS `url()`) resolve against that file's folder and are inlined; external http(s) images are inlined too. Fonts must exist in the Figma file. Solid colors and text that exactly match a local color variable, paint style, or text style get bound to it (see useDesignSystem). The DesignAgent plugin must be open with the bridge enabled.\n\nFIDELITY NOTES (current supported-CSS subset \u2014 staying inside it avoids silent re-renders):\n- Reliable: flex rows/columns (justify-content incl. space-between/around/evenly, gap, flex-grow, flex-wrap \u2192 wrapping Auto Layout with its line gap); px min-/max-width/height (\u2192 Figma min/max sizes); CSS grid (display:grid \u2192 native Figma grid: fr tracks stay flexible, other tracks keep their measured px; column/row spans, grid-area and explicit line placement are kept as real cells; gaps); position:absolute/fixed children (pinned at their measured x/y, in any document order); solid fills, linear + radial gradients, multi-layer backgrounds (each layer a fill), background-image url(), border, border-radius, box-shadow, backdrop-filter: blur() (\u2192 background blur; add `set_effect glass` afterwards for frosted glass); inline <svg> \u2192 native vectors; text-wrap: balance/pretty; variable-font axes via font-variation-settings; Google fonts.\n- Layer names come from data-name \u2192 id \u2192 aria-label \u2192 first class \u2192 tag; the top frame is named after <title>. Set these in the HTML to get a readable layer tree.\n- Wrapped text sits in a hugging Auto Layout wrapper so it grows (and pushes siblings) when Figma breaks lines differently from the browser; single-line text hugs its content.\n- Known limits: conic gradients flatten to their first stop; ellipse radial shapes render as circles; flex-wrap: wrap-reverse and a grid offset by justify-content/align-content fall back to pinned or auto-flowed children; auto-fill/auto-fit and auto grid tracks become fixed px tracks; only fonts installed in Figma render (others fall back).\n- Returns the new frame's id immediately and finishes painting in the background; take_screenshot on that id waits for the paint to finish. Omit x/y to auto-place to the right of existing content (works inside a SECTION `parentId` too). Pass `replaceId` (an id from a prior call) to re-render in place instead of stacking a new frame; render very large pages section-by-section.",
+    description: "Render HTML into Figma as real layers (frames, text, rectangles, images). Provide `html` directly OR a `path` to an .html file in the project or in temp space (your scratchpad / the OS temp dir are fine \u2014 no need to copy into the project). With `path`, relative image paths (`<img src>`, CSS `url()`) resolve against that file's folder and are inlined; external http(s) images are inlined too. Fonts must exist in the Figma file. Solid colors and text that exactly match a local color variable, paint style, or text style get bound to it (see useDesignSystem). The DesignAgent plugin must be open with the bridge enabled.\n\nFIDELITY NOTES (current supported-CSS subset \u2014 staying inside it avoids silent re-renders):\n- Reliable: flex rows/columns (justify-content incl. space-between/around/evenly, gap, flex-grow, flex-wrap \u2192 wrapping Auto Layout with its line gap); px min-/max-width/height (\u2192 Figma min/max sizes); CSS grid (display:grid \u2192 native Figma grid: fr tracks stay flexible, other tracks keep their measured px; column/row spans, grid-area and explicit line placement are kept as real cells; gaps); position:absolute/fixed children (pinned at their measured x/y, in any document order); solid fills, linear + radial gradients, multi-layer backgrounds (each layer a fill), background-image url(), border, border-radius, box-shadow, backdrop-filter: blur() (\u2192 background blur; add `set_effect glass` afterwards for frosted glass); inline <svg> \u2192 native vectors; text-wrap: balance/pretty; variable-font axes via font-variation-settings; Google fonts.\n- Layer names come from data-name \u2192 id \u2192 aria-label \u2192 first class \u2192 tag; the top frame is named after <title>. Set these in the HTML to get a readable layer tree.\n- Wrapped text sits in a hugging Auto Layout wrapper so it grows (and pushes siblings) when Figma breaks lines differently from the browser; single-line text hugs its content.\n- Known limits: conic gradients flatten to their first stop; ellipse radial shapes render as circles; flex-wrap: wrap-reverse and a grid offset by justify-content/align-content fall back to pinned or auto-flowed children; auto-fill/auto-fit and auto grid tracks become fixed px tracks; only fonts installed in Figma render (others fall back).\n- Returns the new frame's id immediately and finishes painting in the background; take_screenshot on that id waits for the paint to finish. Omit x/y to auto-place to the right of existing content (works inside a SECTION `parentId` too). Pass `replaceId` (an id from a prior call) to re-render in place instead of stacking a new frame; render very large pages section-by-section.\n\nRUNNING APPS: pass `url` (a localhost dev server or a public page) instead of html/path to capture the live page: it loads in a headless Google Chrome, Microsoft Edge or Brave with a throwaway profile (so pages behind a login are out of reach), animations are frozen and images inlined. `widths` captures several breakpoints in one call, one frame each, side by side.",
     inputSchema: {
       html: external_exports.string().optional().describe("Raw HTML to render."),
       path: external_exports.string().optional().describe("Path to an .html file in the project."),
+      url: external_exports.string().optional().describe("A running page to capture instead of html/path: http(s) localhost or public URL."),
+      widths: external_exports.array(external_exports.number().min(320).max(2560)).min(1).max(4).optional().describe("url only: capture at each of these viewport widths (e.g. [390, 1280]); one frame per width. Default [width ?? 1280]."),
       x: external_exports.number().optional(),
       y: external_exports.number().optional(),
       parentId: external_exports.string().optional(),
@@ -27034,6 +27535,16 @@ server.registerTool(
   },
   async (args) => {
     try {
+      const sources = [args.html, args.path, args.url].filter((v) => v !== void 0 && v !== "").length;
+      if (sources !== 1) {
+        return fail(new Error('Provide exactly one of "html", "path" or "url".'));
+      }
+      if (args.widths && !args.url) {
+        return fail(new Error('"widths" only applies with "url"; use "width" for html or path.'));
+      }
+      if (args.url) {
+        return await captureUrlToDesign(args);
+      }
       let html = args.html;
       if (!html && args.path) {
         html = await readHtmlFile(args.path);
@@ -27070,14 +27581,18 @@ server.registerTool(
   },
   async (args) => {
     try {
-      const result = await callPlugin("take_screenshot", {
-        nodeId: args.nodeId,
-        scale: args.scale
-      });
+      const result = await callPlugin(
+        "take_screenshot",
+        {
+          nodeId: args.nodeId,
+          scale: args.scale
+        },
+        SCREENSHOT_TIMEOUT_MS
+      );
       if (!result?.base64) {
         return fail(new Error("No image was produced."));
       }
-      const caption = `${result.name ?? "node"} \u2014 ${Math.round(result.width ?? 0)}\xD7${Math.round(result.height ?? 0)}`;
+      const caption = `${result.name ?? "node"} \u2014 ${Math.round(result.width ?? 0)}\xD7${Math.round(result.height ?? 0)}` + (result.stillPainting ? " (still painting; take another screenshot shortly)" : "");
       return okImage(result.base64, result.mimeType ?? "image/png", caption);
     } catch (error2) {
       return fail(error2);
@@ -27114,7 +27629,7 @@ server.registerTool(
         args.format === "mp4" || args.format === "webm" || args.format === "gif" ? 3e5 : 12e4
       );
       const dir = args.dir ?? "assets";
-      await (0, import_promises2.mkdir)(resolveInProject(dir), { recursive: true });
+      await (0, import_promises3.mkdir)(resolveInProject(dir), { recursive: true });
       const usedNames = /* @__PURE__ */ new Set();
       const written = [];
       for (const asset of result.assets ?? []) {
@@ -27125,7 +27640,7 @@ server.registerTool(
         }
         usedNames.add(file);
         const path = `${dir}/${file}`;
-        await (0, import_promises2.writeFile)(resolveInProject(path), Buffer.from(asset.base64, "base64"));
+        await (0, import_promises3.writeFile)(resolveInProject(path), Buffer.from(asset.base64, "base64"));
         written.push({ nodeId: asset.nodeId, path, format: asset.format, width: asset.width, height: asset.height });
       }
       return ok({ written, errors: result.errors ?? [] });

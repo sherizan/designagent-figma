@@ -8,8 +8,8 @@ clone → isolate → export → remove chain on the botim playground's nested c
 Question: does an Expo web route, captured through the Playwright MCP with computed styles
 inlined into the DOM, render acceptably through html_to_design? Blocked on 2026-09-26: the
 Prototo app (`proto/apps/prototo-app`) has no web target (no react-native-web / react-dom).
-Unblock by adding web to the app, then probe one route with a throwaway script. Yes → a bounded
-`url_to_design` tool in the MCP server. No → design the native route (React DevTools / Hermes
+Unblock by adding web to the app, then probe one route with a throwaway script. Yes → it works
+today through `html_to_design { url }` (shipped in 0.27.0). No → design the native route (React DevTools / Hermes
 view tree → design tree), which belongs at least half in Prototo. `capture_simulator` (flat
 screenshot) shipped in 0.23.0 as the interim.
 

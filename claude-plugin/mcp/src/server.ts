@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { WebSocket } from 'ws';
 import { runBroker, BROKER_PROTOCOL_VERSION, BUILD_MTIME } from './broker';
 import { runChatGuard } from './chat';
+import { capturePage } from './capture';
 import { resolveProjectRoot, deriveProjectLabel } from './project-root';
 
 // DesignAgent MCP server.
@@ -27,6 +28,8 @@ import { resolveProjectRoot, deriveProjectLabel } from './project-root';
 const IS_BROKER = process.argv.includes('--broker');
 const PORT = Number(process.env.DESIGNAGENT_BRIDGE_PORT ?? 3790);
 const REQUEST_TIMEOUT_MS = 20000;
+// take_screenshot waits for a slow html_to_design paint (the sandbox gives up at 110s).
+const SCREENSHOT_TIMEOUT_MS = 120000;
 
 // Identifies this specific server process. Sent to the plugin in the handshake
 // ack so the plugin can tell when it has (re)paired with a *different* server
@@ -1773,14 +1776,21 @@ server.registerTool(
         'batch',
         { operations, screenshot: args.screenshot, screenshotScale: args.screenshotScale },
         60_000
-      )) as { image?: { base64: string; mimeType: string; name?: string; width?: number; height?: number } } & Record<string, unknown>;
+      )) as {
+        image?: { base64: string; mimeType: string; name?: string; width?: number; height?: number; stillPainting?: boolean };
+      } & Record<string, unknown>;
       countBatchOps(result);
       if (result?.image?.base64) {
         const { image, ...rest } = result;
         return {
           content: [
             { type: 'text', text: JSON.stringify(rest) },
-            { type: 'text', text: `${image.name ?? 'node'} — ${Math.round(image.width ?? 0)}×${Math.round(image.height ?? 0)}` },
+            {
+              type: 'text',
+              text:
+                `${image.name ?? 'node'} — ${Math.round(image.width ?? 0)}×${Math.round(image.height ?? 0)}` +
+                (image.stillPainting ? ' (still painting; take another screenshot shortly)' : '')
+            },
             { type: 'image', data: image.base64, mimeType: image.mimeType }
           ]
         };
@@ -1795,14 +1805,79 @@ server.registerTool(
   }
 );
 
+// html_to_design { url }: capture the running page once per width, then render each
+// capture through the normal html path. Later widths omit x/y so the sandbox auto-places
+// them to the right of the previous frame.
+async function captureUrlToDesign(args: {
+  url?: string;
+  widths?: number[];
+  width?: number;
+  x?: number;
+  y?: number;
+  parentId?: string;
+  replaceId?: string;
+  useDesignSystem?: boolean;
+}): Promise<ToolResult> {
+  const url = String(args.url);
+  if (!/^https?:\/\//i.test(url)) {
+    return fail(new Error('"url" must start with http:// or https://.'));
+  }
+  const widths = args.widths ?? [args.width ?? 1280];
+  if (args.replaceId && widths.length > 1) {
+    return fail(new Error('"replaceId" can only replace one frame: pass a single width.'));
+  }
+  countToolCall('html_to_design_url');
+  const frames: Array<{ width: number; id: string; name: string }> = [];
+  for (const [i, width] of widths.entries()) {
+    let capture;
+    try {
+      capture = await capturePage(url, { width });
+    } catch (error) {
+      countToolCall('html_to_design_url_pre');
+      if (frames.length === 0) return fail(error);
+      return ok({ frames, error: `Stopped at width ${width}: ${error instanceof Error ? error.message : String(error)}` });
+    }
+    const html = await inlineExternalImages(capture.html);
+    const first = i === 0;
+    const result = (await callPlugin(
+      'html_to_design',
+      {
+        html,
+        width,
+        x: first ? args.x : undefined,
+        y: first ? args.y : undefined,
+        parentId: args.parentId,
+        replaceId: args.replaceId,
+        useDesignSystem: args.useDesignSystem
+      },
+      undefined,
+      'html_to_design'
+    )) as { id: string; name: string; rendering?: boolean };
+    if (widths.length === 1) {
+      return ok(result);
+    }
+    const name = `${capture.title.trim() || url} — ${width}`;
+    await callPlugin('rename', { nodeId: result.id, name }, undefined, 'html_to_design').catch(() => undefined);
+    frames.push({ width, id: result.id, name });
+  }
+  return ok({ frames, rendering: true });
+}
+
 server.registerTool(
   'html_to_design',
   {
     description:
-      'Render HTML into Figma as real layers (frames, text, rectangles, images). Provide `html` directly OR a `path` to an .html file in the project or in temp space (your scratchpad / the OS temp dir are fine — no need to copy into the project). With `path`, relative image paths (`<img src>`, CSS `url()`) resolve against that file\'s folder and are inlined; external http(s) images are inlined too. Fonts must exist in the Figma file. Solid colors and text that exactly match a local color variable, paint style, or text style get bound to it (see useDesignSystem). The DesignAgent plugin must be open with the bridge enabled.\n\nFIDELITY NOTES (current supported-CSS subset — staying inside it avoids silent re-renders):\n- Reliable: flex rows/columns (justify-content incl. space-between/around/evenly, gap, flex-grow, flex-wrap → wrapping Auto Layout with its line gap); px min-/max-width/height (→ Figma min/max sizes); CSS grid (display:grid → native Figma grid: fr tracks stay flexible, other tracks keep their measured px; column/row spans, grid-area and explicit line placement are kept as real cells; gaps); position:absolute/fixed children (pinned at their measured x/y, in any document order); solid fills, linear + radial gradients, multi-layer backgrounds (each layer a fill), background-image url(), border, border-radius, box-shadow, backdrop-filter: blur() (→ background blur; add `set_effect glass` afterwards for frosted glass); inline <svg> → native vectors; text-wrap: balance/pretty; variable-font axes via font-variation-settings; Google fonts.\n- Layer names come from data-name → id → aria-label → first class → tag; the top frame is named after <title>. Set these in the HTML to get a readable layer tree.\n- Wrapped text sits in a hugging Auto Layout wrapper so it grows (and pushes siblings) when Figma breaks lines differently from the browser; single-line text hugs its content.\n- Known limits: conic gradients flatten to their first stop; ellipse radial shapes render as circles; flex-wrap: wrap-reverse and a grid offset by justify-content/align-content fall back to pinned or auto-flowed children; auto-fill/auto-fit and auto grid tracks become fixed px tracks; only fonts installed in Figma render (others fall back).\n- Returns the new frame\'s id immediately and finishes painting in the background; take_screenshot on that id waits for the paint to finish. Omit x/y to auto-place to the right of existing content (works inside a SECTION `parentId` too). Pass `replaceId` (an id from a prior call) to re-render in place instead of stacking a new frame; render very large pages section-by-section.',
+      'Render HTML into Figma as real layers (frames, text, rectangles, images). Provide `html` directly OR a `path` to an .html file in the project or in temp space (your scratchpad / the OS temp dir are fine — no need to copy into the project). With `path`, relative image paths (`<img src>`, CSS `url()`) resolve against that file\'s folder and are inlined; external http(s) images are inlined too. Fonts must exist in the Figma file. Solid colors and text that exactly match a local color variable, paint style, or text style get bound to it (see useDesignSystem). The DesignAgent plugin must be open with the bridge enabled.\n\nFIDELITY NOTES (current supported-CSS subset — staying inside it avoids silent re-renders):\n- Reliable: flex rows/columns (justify-content incl. space-between/around/evenly, gap, flex-grow, flex-wrap → wrapping Auto Layout with its line gap); px min-/max-width/height (→ Figma min/max sizes); CSS grid (display:grid → native Figma grid: fr tracks stay flexible, other tracks keep their measured px; column/row spans, grid-area and explicit line placement are kept as real cells; gaps); position:absolute/fixed children (pinned at their measured x/y, in any document order); solid fills, linear + radial gradients, multi-layer backgrounds (each layer a fill), background-image url(), border, border-radius, box-shadow, backdrop-filter: blur() (→ background blur; add `set_effect glass` afterwards for frosted glass); inline <svg> → native vectors; text-wrap: balance/pretty; variable-font axes via font-variation-settings; Google fonts.\n- Layer names come from data-name → id → aria-label → first class → tag; the top frame is named after <title>. Set these in the HTML to get a readable layer tree.\n- Wrapped text sits in a hugging Auto Layout wrapper so it grows (and pushes siblings) when Figma breaks lines differently from the browser; single-line text hugs its content.\n- Known limits: conic gradients flatten to their first stop; ellipse radial shapes render as circles; flex-wrap: wrap-reverse and a grid offset by justify-content/align-content fall back to pinned or auto-flowed children; auto-fill/auto-fit and auto grid tracks become fixed px tracks; only fonts installed in Figma render (others fall back).\n- Returns the new frame\'s id immediately and finishes painting in the background; take_screenshot on that id waits for the paint to finish. Omit x/y to auto-place to the right of existing content (works inside a SECTION `parentId` too). Pass `replaceId` (an id from a prior call) to re-render in place instead of stacking a new frame; render very large pages section-by-section.\n\nRUNNING APPS: pass `url` (a localhost dev server or a public page) instead of html/path to capture the live page: it loads in a headless Google Chrome, Microsoft Edge or Brave with a throwaway profile (so pages behind a login are out of reach), animations are frozen and images inlined. `widths` captures several breakpoints in one call, one frame each, side by side.',
     inputSchema: {
       html: z.string().optional().describe('Raw HTML to render.'),
       path: z.string().optional().describe('Path to an .html file in the project.'),
+      url: z.string().optional().describe('A running page to capture instead of html/path: http(s) localhost or public URL.'),
+      widths: z
+        .array(z.number().min(320).max(2560))
+        .min(1)
+        .max(4)
+        .optional()
+        .describe('url only: capture at each of these viewport widths (e.g. [390, 1280]); one frame per width. Default [width ?? 1280].'),
       x: z.number().optional(),
       y: z.number().optional(),
       parentId: z.string().optional(),
@@ -1823,6 +1898,16 @@ server.registerTool(
   },
   async (args) => {
     try {
+      const sources = [args.html, args.path, args.url].filter((v) => v !== undefined && v !== '').length;
+      if (sources !== 1) {
+        return fail(new Error('Provide exactly one of "html", "path" or "url".'));
+      }
+      if (args.widths && !args.url) {
+        return fail(new Error('"widths" only applies with "url"; use "width" for html or path.'));
+      }
+      if (args.url) {
+        return await captureUrlToDesign(args);
+      }
       let html = args.html;
       if (!html && args.path) {
         html = await readHtmlFile(args.path);
@@ -1864,20 +1949,27 @@ server.registerTool(
   },
   async (args) => {
     try {
-      const result = (await callPlugin('take_screenshot', {
-        nodeId: args.nodeId,
-        scale: args.scale
-      })) as {
+      const result = (await callPlugin(
+        'take_screenshot',
+        {
+          nodeId: args.nodeId,
+          scale: args.scale
+        },
+        SCREENSHOT_TIMEOUT_MS
+      )) as {
         base64?: string;
         mimeType?: string;
         name?: string;
         width?: number;
         height?: number;
+        stillPainting?: boolean;
       };
       if (!result?.base64) {
         return fail(new Error('No image was produced.'));
       }
-      const caption = `${result.name ?? 'node'} — ${Math.round(result.width ?? 0)}×${Math.round(result.height ?? 0)}`;
+      const caption =
+        `${result.name ?? 'node'} — ${Math.round(result.width ?? 0)}×${Math.round(result.height ?? 0)}` +
+        (result.stillPainting ? ' (still painting; take another screenshot shortly)' : '');
       return okImage(result.base64, result.mimeType ?? 'image/png', caption);
     } catch (error) {
       return fail(error);
