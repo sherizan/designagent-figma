@@ -25612,8 +25612,8 @@ var SERIALIZE = `(async () => {
     if (media && media !== 'all') text = '@media ' + media + '{' + text + '}';
     css += text + '\\n';
   }
-  // Drop @font-face: Figma uses its own installed fonts, and the font files only bloat the payload.
-  css = css.replace(/@font-face\\s*{[^}]*}/g, '');
+  // Keep @font-face: frameworks ship metric-matched fallbacks (next/font's "Geist Fallback" is
+  // local Arial resized to Geist's metrics), so text measures right even when the web font can't load.
   const cssUrls = Array.from(new Set(Array.from(css.matchAll(/url\\("(https?:[^"]+)"\\)/g)).map((m) => m[1])));
   for (const u of cssUrls) { const d = await toDataUrl(u); if (d) css = css.split('url("' + u + '")').join('url("' + d + '")'); }
   // The importer measures synchronously, so anything mid-animation would read as invisible.
@@ -25836,7 +25836,8 @@ async function capturePage(url, opts) {
         `--window-size=${width},${height}`,
         "about:blank"
       ],
-      { stdio: ["ignore", "ignore", "pipe"] }
+      // Own process group (POSIX), so cleanup can take Chrome's helper processes down with it.
+      { stdio: ["ignore", "ignore", "pipe"], detached: process.platform !== "win32" }
     );
     const wsUrl = await waitForDevtools(chrome);
     const socket = new import_websocket.default(wsUrl, { perMessageDeflate: false, maxPayload: 256 * 1024 * 1024 });
@@ -25910,11 +25911,20 @@ async function capturePage(url, opts) {
     } catch {
     }
     const proc = chrome;
-    if (proc && proc.exitCode === null) {
-      const exited = new Promise((r) => proc.once("exit", () => r()));
-      proc.kill();
-      await Promise.race([exited, sleep(3e3)]);
-      if (proc.exitCode === null) proc.kill("SIGKILL");
+    if (proc?.pid) {
+      const killGroup = (signal) => {
+        try {
+          if (process.platform === "win32") proc.kill(signal);
+          else process.kill(-proc.pid, signal);
+        } catch {
+        }
+      };
+      if (proc.exitCode === null) {
+        const exited = new Promise((r) => proc.once("exit", () => r()));
+        killGroup("SIGTERM");
+        await Promise.race([exited, sleep(3e3)]);
+      }
+      killGroup("SIGKILL");
     }
     try {
       (0, import_node_fs3.rmSync)(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
