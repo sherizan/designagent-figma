@@ -287,7 +287,7 @@ export async function assertCapturableUrl(raw: string): Promise<AddressClass | '
 // Every request the page makes (navigations, redirects, subresources, its own fetches) is
 // checked against the resolved address: blocked hosts never load, and a page that started
 // public can't reach private or loopback addresses.
-async function requestAllowed(rawUrl: string, origin: AddressClass | 'unresolved', hostCache: Map<string, Promise<AddressClass | 'unresolved'>>): Promise<boolean> {
+async function requestAllowed(rawUrl: string, origin: AddressClass, hostCache: Map<string, Promise<AddressClass | 'unresolved'>>): Promise<boolean> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -315,7 +315,9 @@ export async function capturePage(
   url: string,
   opts: { width: number; height?: number; timeoutMs?: number }
 ): Promise<{ html: string; title: string; height: number }> {
-  const origin = await assertCapturableUrl(url);
+  // An origin we couldn't resolve gets the strictest treatment: only public destinations.
+  const checked = await assertCapturableUrl(url);
+  const origin: AddressClass = checked === 'unresolved' ? 'public' : checked;
   const browser = findBrowser();
   if (!browser) {
     throw new Error(`Capturing a URL needs ${BROWSER_NAMES} installed (or DESIGNAGENT_BROWSER pointing at one).`);
@@ -367,6 +369,18 @@ export async function capturePage(
         .catch(() => undefined);
     });
     await s('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
+    // Backstop for DNS rebinding: the address a response actually came from must pass the
+    // same policy, or the capture is refused.
+    let violation: string | null = null;
+    cdp.on('Network.responseReceived', (params) => {
+      const ip = String((params.response as { remoteIPAddress?: string } | undefined)?.remoteIPAddress ?? '');
+      if (!ip) return;
+      const cls = classifyAddress(ip);
+      if (cls === 'blocked' || (origin === 'public' && cls !== 'public')) {
+        violation ??= `${String((params.response as { url?: string }).url ?? '')} (${ip})`;
+      }
+    });
+    await s('Network.enable');
     await s('Page.enable');
     await s('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 600 });
     await s('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
@@ -389,6 +403,9 @@ export async function capturePage(
       awaitPromise: true,
       returnByValue: true
     });
+    if (violation) {
+      throw new Error(`Refusing to capture ${url}: it reached a disallowed address, ${violation}.`);
+    }
     if (!res.result.value) {
       throw new Error(`Could not read ${url}: ${res.exceptionDetails?.text ?? 'the page returned nothing'}`);
     }

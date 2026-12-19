@@ -25809,7 +25809,8 @@ async function requestAllowed(rawUrl, origin, hostCache) {
 }
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function capturePage(url, opts) {
-  const origin = await assertCapturableUrl(url);
+  const checked = await assertCapturableUrl(url);
+  const origin = checked === "unresolved" ? "public" : checked;
   const browser = findBrowser();
   if (!browser) {
     throw new Error(`Capturing a URL needs ${BROWSER_NAMES} installed (or DESIGNAGENT_BROWSER pointing at one).`);
@@ -25857,6 +25858,16 @@ async function capturePage(url, opts) {
       ).catch(() => void 0);
     });
     await s("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
+    let violation = null;
+    cdp.on("Network.responseReceived", (params) => {
+      const ip = String(params.response?.remoteIPAddress ?? "");
+      if (!ip) return;
+      const cls = classifyAddress(ip);
+      if (cls === "blocked" || origin === "public" && cls !== "public") {
+        violation ??= `${String(params.response.url ?? "")} (${ip})`;
+      }
+    });
+    await s("Network.enable");
     await s("Page.enable");
     await s("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 600 });
     await s("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
@@ -25876,6 +25887,9 @@ async function capturePage(url, opts) {
       awaitPromise: true,
       returnByValue: true
     });
+    if (violation) {
+      throw new Error(`Refusing to capture ${url}: it reached a disallowed address, ${violation}.`);
+    }
     if (!res.result.value) {
       throw new Error(`Could not read ${url}: ${res.exceptionDetails?.text ?? "the page returned nothing"}`);
     }
