@@ -980,9 +980,19 @@ server.registerTool(
   'list_page_nodes',
   {
     description:
-      "List the current Figma page's top-level nodes (id, name, type, x, y, width, height). Use to find a frame by name/position — e.g. to recover and `delete`/`replaceId` an html_to_design frame whose earlier render is an orphan."
+      "List the current Figma page's top-level nodes (id, name, type, x, y, width, height). Use to find a frame by name/position — e.g. to recover and `delete`/`replaceId` an html_to_design frame whose earlier render is an orphan.\n\nSEARCH: pass any of `name`, `type`, `text` or `within` to search every layer on the page (or inside one node) instead — far cheaper than walking get_spec to find something in a big file. Matches return id, name, type, path (parent chain, e.g. \"Home › Header › Nav\"), size and, for text layers, the first 80 characters. `count` is the total number of matches; at most `limit` are returned.",
+    inputSchema: {
+      name: z.string().optional().describe('Search: layer name contains this (case-insensitive).'),
+      type: z
+        .union([z.string(), z.array(z.string())])
+        .optional()
+        .describe('Search: layer type(s), e.g. "TEXT" or ["FRAME","INSTANCE"]. FRAME, GROUP, SECTION, COMPONENT, COMPONENT_SET, INSTANCE, TEXT, RECTANGLE, ELLIPSE, VECTOR, LINE, POLYGON, STAR, BOOLEAN_OPERATION, SLICE.'),
+      text: z.string().optional().describe('Search: text layers whose content contains this (case-insensitive).'),
+      within: z.string().optional().describe('Search only inside this node id (a frame, section, group or component).'),
+      limit: z.number().optional().describe('Search: max matches returned, 1–200 (default 50).')
+    }
   },
-  async () => run('list_page_nodes')
+  async (args) => run('list_page_nodes', args)
 );
 
 server.registerTool(
