@@ -3304,8 +3304,8 @@ var require_utils = __commonJS({
     var HOST_DELIMS = { "@": "%40", "/": "%2F", "?": "%3F", "#": "%23", ":": "%3A" };
     var HOST_DELIM_RE = /[@/?#:]/g;
     var HOST_DELIM_NO_COLON_RE = /[@/?#]/g;
-    function reescapeHostDelimiters(host, isIP2) {
-      const re = isIP2 ? HOST_DELIM_NO_COLON_RE : HOST_DELIM_RE;
+    function reescapeHostDelimiters(host, isIP3) {
+      const re = isIP3 ? HOST_DELIM_NO_COLON_RE : HOST_DELIM_RE;
       re.lastIndex = 0;
       return host.replace(re, (ch) => HOST_DELIMS[ch]);
     }
@@ -3787,7 +3787,7 @@ var require_fast_uri = __commonJS({
         fragment: void 0
       };
       let malformedAuthorityOrPort = false;
-      let isIP2 = false;
+      let isIP3 = false;
       if (options.reference === "suffix") {
         if (options.scheme) {
           uri = options.scheme + ":" + uri;
@@ -3817,9 +3817,9 @@ var require_fast_uri = __commonJS({
           if (ipv4result === false) {
             const ipv6result = normalizeIPv6(parsed.host);
             parsed.host = ipv6result.host.toLowerCase();
-            isIP2 = ipv6result.isIPV6;
+            isIP3 = ipv6result.isIPV6;
           } else {
-            isIP2 = true;
+            isIP3 = true;
           }
         }
         if (parsed.scheme === void 0 && parsed.userinfo === void 0 && parsed.host === void 0 && parsed.port === void 0 && parsed.query === void 0 && !parsed.path) {
@@ -3836,7 +3836,7 @@ var require_fast_uri = __commonJS({
         }
         const schemeHandler = getSchemeHandler(options.scheme || parsed.scheme);
         if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport)) {
-          if (parsed.host && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP2 === false && nonSimpleDomain(parsed.host)) {
+          if (parsed.host && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP3 === false && nonSimpleDomain(parsed.host)) {
             try {
               parsed.host = URL.domainToASCII(parsed.host.toLowerCase());
             } catch (e) {
@@ -3850,7 +3850,7 @@ var require_fast_uri = __commonJS({
               parsed.scheme = unescape(parsed.scheme);
             }
             if (parsed.host !== void 0) {
-              parsed.host = reescapeHostDelimiters(unescape(parsed.host), isIP2);
+              parsed.host = reescapeHostDelimiters(unescape(parsed.host), isIP3);
             }
           }
           if (parsed.path) {
@@ -10570,7 +10570,7 @@ var import_node_child_process3 = require("node:child_process");
 var import_node_crypto2 = require("node:crypto");
 var import_promises2 = require("node:dns/promises");
 var import_promises3 = require("node:fs/promises");
-var import_node_net = require("node:net");
+var import_node_net2 = require("node:net");
 var import_node_os4 = require("node:os");
 var import_node_util = require("node:util");
 var import_node_path5 = require("node:path");
@@ -25537,6 +25537,7 @@ function runBroker() {
 var import_node_child_process2 = require("node:child_process");
 var import_promises = require("node:dns/promises");
 var import_node_fs3 = require("node:fs");
+var import_node_net = require("node:net");
 var import_node_os3 = require("node:os");
 var import_node_path3 = require("node:path");
 var BROWSER_NAMES = "Google Chrome, Microsoft Edge or Brave";
@@ -25662,6 +25663,7 @@ var Cdp = class {
     this.seq = 0;
     this.pending = /* @__PURE__ */ new Map();
     this.listeners = [];
+    this.handlers = /* @__PURE__ */ new Map();
     ws.on("message", (data) => {
       let msg;
       try {
@@ -25676,6 +25678,7 @@ var Cdp = class {
         if (msg.error) p.reject(new Error(msg.error.message));
         else p.resolve(msg.result);
       } else if (msg.method) {
+        this.handlers.get(msg.method)?.(msg.params ?? {}, msg.sessionId);
         this.listeners = this.listeners.filter((l) => {
           if (l.method !== msg.method) return true;
           l.resolve();
@@ -25687,6 +25690,9 @@ var Cdp = class {
       for (const p of this.pending.values()) p.reject(new Error("The browser closed unexpectedly."));
       this.pending.clear();
     });
+  }
+  on(method, handler) {
+    this.handlers.set(method, handler);
   }
   send(method, params = {}, sessionId) {
     return new Promise((resolve4, reject) => {
@@ -25721,9 +25727,48 @@ function waitForDevtools(chrome) {
     });
   });
 }
-function isLinkLocal(address) {
-  const a = address.toLowerCase();
-  return /^169\.254\./.test(a) || /^fe[89ab][0-9a-f]:/.test(a) || /^::ffff:169\.254\./.test(a);
+function classifyIPv4(ip) {
+  const o = ip.split(".").map(Number);
+  const [a = 0, b = 0] = o;
+  if (a === 0 || a === 169 && b === 254) return "blocked";
+  if (a === 127 || a === 10 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168 || a === 100 && b >= 64 && b <= 127) {
+    return "private";
+  }
+  return "public";
+}
+function classifyAddress(address) {
+  const ip = address.replace(/^\[|\]$/g, "").toLowerCase();
+  const family = (0, import_node_net.isIP)(ip);
+  if (family === 4) return classifyIPv4(ip);
+  if (family !== 6) return "blocked";
+  const dotted = /^(?:::ffff:|64:ff9b::)(\d+\.\d+\.\d+\.\d+)$/.exec(ip);
+  if (dotted?.[1]) return classifyIPv4(dotted[1]);
+  const hex = /^(?:::ffff:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip);
+  if (hex?.[1] && hex[2]) {
+    const hi = parseInt(hex[1], 16);
+    const lo = parseInt(hex[2], 16);
+    return classifyIPv4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+  }
+  if (ip === "::") return "blocked";
+  if (/^fe[89ab][0-9a-f]?:/.test(ip)) return "blocked";
+  if (ip === "::1" || /^f[cd][0-9a-f]{0,2}:/.test(ip)) return "private";
+  return "public";
+}
+async function classifyHost(hostname2) {
+  const host = hostname2.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  if (/^metadata(\.google)?\.internal$/.test(host)) return "blocked";
+  if ((0, import_node_net.isIP)(host)) return classifyAddress(host);
+  let addrs;
+  try {
+    addrs = await (0, import_promises.lookup)(host, { all: true });
+  } catch {
+    return "unresolved";
+  }
+  const classes = addrs.map((a) => classifyAddress(a.address));
+  if (classes.length === 0) return "unresolved";
+  if (classes.includes("blocked")) return "blocked";
+  if (classes.includes("private")) return "private";
+  return "public";
 }
 async function assertCapturableUrl(raw) {
   let parsed;
@@ -25735,23 +25780,36 @@ async function assertCapturableUrl(raw) {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`Only http:// and https:// pages can be captured, not ${parsed.protocol}`);
   }
-  const host = parsed.hostname.replace(/^\[|\]$/g, "");
-  if (/^metadata(\.google)?\.internal$/i.test(host)) {
-    throw new Error(`Refusing to capture ${raw}: cloud metadata host.`);
+  const cls = await classifyHost(parsed.hostname);
+  if (cls === "blocked") {
+    throw new Error(`Refusing to capture ${raw}: link-local, metadata or unspecified address.`);
   }
-  let addrs = [];
+  return cls;
+}
+async function requestAllowed(rawUrl, origin, hostCache) {
+  let parsed;
   try {
-    addrs = await (0, import_promises.lookup)(host, { all: true });
+    parsed = new URL(rawUrl);
   } catch {
-    return;
+    return false;
   }
-  if (addrs.some((x) => isLinkLocal(x.address))) {
-    throw new Error(`Refusing to capture ${raw}: link-local address.`);
+  if (parsed.protocol === "data:" || parsed.protocol === "blob:") return true;
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+    return false;
   }
+  let pending2 = hostCache.get(parsed.hostname);
+  if (!pending2) {
+    pending2 = classifyHost(parsed.hostname);
+    hostCache.set(parsed.hostname, pending2);
+  }
+  const cls = await pending2;
+  if (cls === "blocked") return false;
+  if (origin === "public" && cls !== "public") return false;
+  return true;
 }
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function capturePage(url, opts) {
-  await assertCapturableUrl(url);
+  const origin = await assertCapturableUrl(url);
   const browser = findBrowser();
   if (!browser) {
     throw new Error(`Capturing a URL needs ${BROWSER_NAMES} installed (or DESIGNAGENT_BROWSER pointing at one).`);
@@ -25790,6 +25848,15 @@ async function capturePage(url, opts) {
     const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
     const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
     const s = (m, p = {}) => cdp.send(m, p, sessionId);
+    const hostCache = /* @__PURE__ */ new Map();
+    cdp.on("Fetch.requestPaused", (params, sid) => {
+      const requestId = String(params.requestId);
+      const reqUrl = String(params.request?.url ?? "");
+      void requestAllowed(reqUrl, origin, hostCache).then(
+        (allowed) => allowed ? cdp.send("Fetch.continueRequest", { requestId }, sid) : cdp.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, sid)
+      ).catch(() => void 0);
+    });
+    await s("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
     await s("Page.enable");
     await s("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 600 });
     await s("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
@@ -25799,11 +25866,11 @@ async function capturePage(url, opts) {
       throw new Error(`Could not load ${url}: ${nav.errorText}`);
     }
     await Promise.race([loaded, sleep(15e3)]);
-    const landed = await s("Runtime.evaluate", { expression: "location.href", returnByValue: true });
-    if (landed.result.value && landed.result.value !== url) {
-      await assertCapturableUrl(landed.result.value);
-    }
     await s("Runtime.evaluate", { expression: SETTLE, awaitPromise: true });
+    const landed = await s("Runtime.evaluate", { expression: "location.href", returnByValue: true });
+    if (!landed.result.value || !await requestAllowed(landed.result.value, origin, hostCache)) {
+      throw new Error(`Refusing to capture ${url}: it ended up on ${landed.result.value ?? "an unknown page"}.`);
+    }
     const res = await s("Runtime.evaluate", {
       expression: SERIALIZE,
       awaitPromise: true,
@@ -26322,7 +26389,7 @@ async function readHtmlFile(path) {
   return (0, import_promises3.readFile)(resolveReadable(path), "utf8");
 }
 function isPrivateAddress(ip) {
-  const family = (0, import_node_net.isIP)(ip);
+  const family = (0, import_node_net2.isIP)(ip);
   if (family === 4) {
     const o = ip.split(".").map(Number);
     if (o[0] === 127 || o[0] === 10 || o[0] === 0) return true;

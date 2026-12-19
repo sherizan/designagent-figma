@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { WebSocket } from 'ws';
@@ -142,6 +143,11 @@ class Cdp {
   private seq = 0;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private listeners: Array<{ method: string; resolve: () => void }> = [];
+  private handlers = new Map<string, (params: Record<string, unknown>, sessionId?: string) => void>();
+
+  on(method: string, handler: (params: Record<string, unknown>, sessionId?: string) => void): void {
+    this.handlers.set(method, handler);
+  }
 
   constructor(private readonly ws: WebSocket) {
     ws.on('message', (data) => {
@@ -158,6 +164,7 @@ class Cdp {
         if (msg.error) p.reject(new Error(msg.error.message));
         else p.resolve(msg.result);
       } else if (msg.method) {
+        this.handlers.get(msg.method)?.(msg.params ?? {}, msg.sessionId);
         this.listeners = this.listeners.filter((l) => {
           if (l.method !== msg.method) return true;
           l.resolve();
@@ -207,14 +214,60 @@ function waitForDevtools(chrome: ChildProcess): Promise<string> {
   });
 }
 
-// Only http(s), and never link-local / cloud metadata hosts (169.254.0.0/16, fe80::/10).
-// Loopback and private LAN addresses stay allowed: capturing a local dev server is the point.
-function isLinkLocal(address: string): boolean {
-  const a = address.toLowerCase();
-  return /^169\.254\./.test(a) || /^fe[89ab][0-9a-f]:/.test(a) || /^::ffff:169\.254\./.test(a);
+// Address policy. "blocked" is never reachable (link-local incl. cloud metadata, unspecified);
+// "private" (loopback, LAN, CGNAT, ULA) is fine for a local dev server but must not be reached
+// from a public page; "public" is everything else.
+export type AddressClass = 'blocked' | 'private' | 'public';
+
+function classifyIPv4(ip: string): AddressClass {
+  const o = ip.split('.').map(Number);
+  const [a = 0, b = 0] = o;
+  if (a === 0 || (a === 169 && b === 254)) return 'blocked';
+  if (a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)) {
+    return 'private';
+  }
+  return 'public';
 }
 
-export async function assertCapturableUrl(raw: string): Promise<void> {
+export function classifyAddress(address: string): AddressClass {
+  const ip = address.replace(/^\[|\]$/g, '').toLowerCase();
+  const family = isIP(ip);
+  if (family === 4) return classifyIPv4(ip);
+  if (family !== 6) return 'blocked'; // unparseable: fail closed
+  // IPv4-mapped (dotted or hex) and NAT64 forms carry an IPv4 address in the last 32 bits.
+  const dotted = /^(?:::ffff:|64:ff9b::)(\d+\.\d+\.\d+\.\d+)$/.exec(ip);
+  if (dotted?.[1]) return classifyIPv4(dotted[1]);
+  const hex = /^(?:::ffff:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip);
+  if (hex?.[1] && hex[2]) {
+    const hi = parseInt(hex[1], 16);
+    const lo = parseInt(hex[2], 16);
+    return classifyIPv4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+  }
+  if (ip === '::') return 'blocked';
+  if (/^fe[89ab][0-9a-f]?:/.test(ip)) return 'blocked'; // fe80::/10 link-local
+  if (ip === '::1' || /^f[cd][0-9a-f]{0,2}:/.test(ip)) return 'private';
+  return 'public';
+}
+
+/** Worst class among the host's addresses; 'unresolved' if DNS fails. */
+async function classifyHost(hostname: string): Promise<AddressClass | 'unresolved'> {
+  const host = hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+  if (/^metadata(\.google)?\.internal$/.test(host)) return 'blocked';
+  if (isIP(host)) return classifyAddress(host);
+  let addrs: Array<{ address: string }>;
+  try {
+    addrs = await lookup(host, { all: true });
+  } catch {
+    return 'unresolved';
+  }
+  const classes = addrs.map((a) => classifyAddress(a.address));
+  if (classes.length === 0) return 'unresolved';
+  if (classes.includes('blocked')) return 'blocked';
+  if (classes.includes('private')) return 'private';
+  return 'public';
+}
+
+export async function assertCapturableUrl(raw: string): Promise<AddressClass | 'unresolved'> {
   let parsed: URL;
   try {
     parsed = new URL(raw);
@@ -224,19 +277,36 @@ export async function assertCapturableUrl(raw: string): Promise<void> {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Only http:// and https:// pages can be captured, not ${parsed.protocol}`);
   }
-  const host = parsed.hostname.replace(/^\[|\]$/g, '');
-  if (/^metadata(\.google)?\.internal$/i.test(host)) {
-    throw new Error(`Refusing to capture ${raw}: cloud metadata host.`);
+  const cls = await classifyHost(parsed.hostname);
+  if (cls === 'blocked') {
+    throw new Error(`Refusing to capture ${raw}: link-local, metadata or unspecified address.`);
   }
-  let addrs: Array<{ address: string }> = [];
+  return cls; // 'unresolved' is left to the browser, which reports the load error itself
+}
+
+// Every request the page makes (navigations, redirects, subresources, its own fetches) is
+// checked against the resolved address: blocked hosts never load, and a page that started
+// public can't reach private or loopback addresses.
+async function requestAllowed(rawUrl: string, origin: AddressClass | 'unresolved', hostCache: Map<string, Promise<AddressClass | 'unresolved'>>): Promise<boolean> {
+  let parsed: URL;
   try {
-    addrs = await lookup(host, { all: true });
+    parsed = new URL(rawUrl);
   } catch {
-    return; // unresolvable: the browser will report the load error itself
+    return false;
   }
-  if (addrs.some((x) => isLinkLocal(x.address))) {
-    throw new Error(`Refusing to capture ${raw}: link-local address.`);
+  if (parsed.protocol === 'data:' || parsed.protocol === 'blob:') return true;
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    return false;
   }
+  let pending = hostCache.get(parsed.hostname);
+  if (!pending) {
+    pending = classifyHost(parsed.hostname);
+    hostCache.set(parsed.hostname, pending);
+  }
+  const cls = await pending;
+  if (cls === 'blocked') return false;
+  if (origin === 'public' && cls !== 'public') return false;
+  return true;
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -245,7 +315,7 @@ export async function capturePage(
   url: string,
   opts: { width: number; height?: number; timeoutMs?: number }
 ): Promise<{ html: string; title: string; height: number }> {
-  await assertCapturableUrl(url);
+  const origin = await assertCapturableUrl(url);
   const browser = findBrowser();
   if (!browser) {
     throw new Error(`Capturing a URL needs ${BROWSER_NAMES} installed (or DESIGNAGENT_BROWSER pointing at one).`);
@@ -284,6 +354,19 @@ export async function capturePage(
     const { targetId } = await cdp.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
     const s = <T = Record<string, unknown>>(m: string, p: Record<string, unknown> = {}): Promise<T> => cdp.send<T>(m, p, sessionId);
+    const hostCache = new Map<string, Promise<AddressClass | 'unresolved'>>();
+    cdp.on('Fetch.requestPaused', (params, sid) => {
+      const requestId = String(params.requestId);
+      const reqUrl = String((params.request as { url?: string } | undefined)?.url ?? '');
+      void requestAllowed(reqUrl, origin, hostCache)
+        .then((allowed) =>
+          allowed
+            ? cdp.send('Fetch.continueRequest', { requestId }, sid)
+            : cdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, sid)
+        )
+        .catch(() => undefined);
+    });
+    await s('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
     await s('Page.enable');
     await s('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 600 });
     await s('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
@@ -294,12 +377,13 @@ export async function capturePage(
     }
     // A page that never fires load (a hung request, a long poll) is captured as it stands.
     await Promise.race([loaded, sleep(15000)]);
-    // A redirect must not leave http(s) or land on a link-local host.
-    const landed = await s<{ result: { value?: string } }>('Runtime.evaluate', { expression: 'location.href', returnByValue: true });
-    if (landed.result.value && landed.result.value !== url) {
-      await assertCapturableUrl(landed.result.value);
-    }
     await s('Runtime.evaluate', { expression: SETTLE, awaitPromise: true });
+    // Defence in depth on top of the request checks: the document we serialize must still be
+    // on an allowed address.
+    const landed = await s<{ result: { value?: string } }>('Runtime.evaluate', { expression: 'location.href', returnByValue: true });
+    if (!landed.result.value || !(await requestAllowed(landed.result.value, origin, hostCache))) {
+      throw new Error(`Refusing to capture ${url}: it ended up on ${landed.result.value ?? 'an unknown page'}.`);
+    }
     const res = await s<{ result: { value?: string }; exceptionDetails?: { text?: string } }>('Runtime.evaluate', {
       expression: SERIALIZE,
       awaitPromise: true,
