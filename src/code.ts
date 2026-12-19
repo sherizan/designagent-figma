@@ -9,6 +9,7 @@ import { generateHtml, type HtmlNode } from './core/htmldoc';
 import { formatVariableValue, loadAnnotationCategories, solidHex } from './core/extract';
 import type { DesignTreeNode, DesignTreeTrack, TextRun } from './shared/designtree';
 import { isScreenLikeNode } from './core/intent';
+import { HandEditLog, type HandEditChange } from './handEdits';
 import type { EmptyAnalysis, Mode } from './core/types';
 import type { ToPluginMessage, ToUIMessage } from './shared/messages';
 
@@ -1336,6 +1337,8 @@ async function createDesignTree(message: {
   // Paints overlap (html_to_design answers before painting, and url captures send one render
   // per width), so the lookup lives while any design-system render is still painting.
   const usesDs = message.useDesignSystem !== false;
+  const release = beginPluginWrite();
+  designTreeReleases.set(message.id, release);
   if (usesDs) {
     dsRenders += 1;
     if (!dsLookup) dsLookup = await buildDsLookup().catch(() => null);
@@ -1343,6 +1346,9 @@ async function createDesignTree(message: {
   try {
     await createDesignTreeInner(message);
   } finally {
+    release();
+    designTreeReleases.delete(message.id);
+    markClaudeTouched(message.replaceId, message.parentId);
     if (usesDs) {
       dsRenders -= 1;
       if (dsRenders === 0) dsLookup = null;
@@ -1427,8 +1433,13 @@ async function createDesignTreeInner(message: {
         );
       });
       pendingPaints.set(frame.id, paint);
+      markClaudeTouched(message.replaceId, message.parentId, frame.id);
+      // From here on the paint only touches this frame's subtree, which the hand-edit log
+      // skips by ancestry, so the designer's edits elsewhere count again.
+      designTreeReleases.get(message.id)?.();
       const done = (): void => {
         pendingPaints.delete(frame.id);
+        recentPaints.set(frame.id, Date.now() + CLAUDE_TOUCH_MS);
         console.log(`html_to_design: painted ${frame.name} in ${Date.now() - t0}ms`);
       };
       paint.then(done, done);
@@ -2576,6 +2587,7 @@ function removeCursorNode(): void {
   cursorNode = null;
   try {
     if (node && !node.removed) {
+      rememberOwnRemoval(node);
       node.remove();
     }
   } catch {
@@ -2589,6 +2601,7 @@ function sweepCursorNodes(): void {
   try {
     for (const child of figma.currentPage.children) {
       if (isCursorLayer(child)) {
+        rememberOwnRemoval(child);
         child.remove();
       }
     }
@@ -2828,7 +2841,8 @@ async function runBridgeCommandInner(
         fileName: figma.root.name || 'Untitled',
         page: figma.currentPage.name,
         selectionCount: selection.length,
-        primary: primary ? { id: primary.id, name: primary.name, type: primary.type } : null
+        primary: primary ? { id: primary.id, name: primary.name, type: primary.type } : null,
+        handEdits: handEdits.take()
       };
     }
     case 'get_design_md':
@@ -4010,7 +4024,21 @@ async function handleBridgeCommand(
   params: Record<string, unknown>
 ): Promise<void> {
   try {
-    const result = await runBridgeCommand(command, params);
+    const release = beginPluginWrite();
+    let result: unknown;
+    try {
+      result = await runBridgeCommand(command, params);
+    } finally {
+      release();
+    }
+    if (!CURSOR_READS.test(command)) markClaudeTouched(params, result);
+    if (handEdits.size > 0 && result && typeof result === 'object' && !Array.isArray(result)) {
+      const n = handEdits.size;
+      result = {
+        ...(result as Record<string, unknown>),
+        handEdits: `${n} layer${n === 1 ? '' : 's'} changed by hand since Claude last checked: call status to see what.`
+      };
+    }
     postToUI({ type: 'BRIDGE_RESULT', id, ok: true, result });
     if (cursorMode) {
       // A write moves the cursor to what it touched; a read only took it off the
@@ -4048,7 +4076,123 @@ figma.on('selectionchange', () => {
   void computeAndPostAnalysis();
 });
 
+// Hand edits: the designer's changes on the page they're on, minus the plugin's own. Our
+// writes arrive as LOCAL changes (and a few, like a reparent, as REMOTE), so they're told
+// apart by timing (anything LOCAL while a command or render runs, plus a tail for events
+// Figma delivers late), by the ids Claude just named or got back, by ancestry (a frame
+// painting or just painted, Claude's cursor) and by remembered ids (cursor removals).
+const handEdits = new HandEditLog();
+// Figma reports changes a beat late: within ~1 s when it's in the background (measured
+// 0.2–0.9 s), so a 2 s tail covers that; ids Claude named or got back stay its own for 10 s
+// more, for anything later still.
+const PLUGIN_WRITE_TAIL_MS = 2000;
+const CLAUDE_TOUCH_MS = 10000;
+const claudeTouched = new Map<string, number>();
+const recentPaints = new Map<string, number>();
+
+const NODE_ID = /^I?\d+:\d+(;\d+:\d+)*$/;
+function collectIds(value: unknown, into: Set<string>, depth = 0): void {
+  if (into.size >= 500 || depth > 4 || value == null) return;
+  if (typeof value === 'string') {
+    if (NODE_ID.test(value)) into.add(value);
+  } else if (Array.isArray(value)) {
+    for (const v of value) collectIds(v, into, depth + 1);
+  } else if (typeof value === 'object') {
+    for (const v of Object.values(value as Record<string, unknown>)) collectIds(v, into, depth + 1);
+  }
+}
+
+function markClaudeTouched(...values: unknown[]): void {
+  const ids = new Set<string>();
+  for (const v of values) collectIds(v, ids);
+  const until = Date.now() + CLAUDE_TOUCH_MS;
+  for (const id of ids) claudeTouched.set(id, until);
+}
+
+function isClaudeTouched(id: string, node: BaseNode | null): boolean {
+  const now = Date.now();
+  const until = claudeTouched.get(id);
+  if (until !== undefined) {
+    if (until > now) return true;
+    claudeTouched.delete(id);
+  }
+  for (let n = node; n && n.type !== 'PAGE'; n = n.parent) {
+    const paintUntil = recentPaints.get(n.id);
+    if (paintUntil !== undefined && paintUntil > now) return true;
+  }
+  return false;
+}
+let pluginWrites = 0;
+let pluginQuietUntil = 0;
+const designTreeReleases = new Map<string, () => void>();
+const ownRemovedIds = new Set<string>();
+
+function beginPluginWrite(): () => void {
+  pluginWrites += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    pluginWrites -= 1;
+    pluginQuietUntil = Date.now() + PLUGIN_WRITE_TAIL_MS;
+  };
+}
+
+function asPluginWrite(work: Promise<unknown>): Promise<unknown> {
+  const release = beginPluginWrite();
+  return work.finally(release);
+}
+
+function rememberOwnRemoval(node: SceneNode): void {
+  ownRemovedIds.add(node.id);
+  if ('findAll' in node) {
+    for (const child of node.findAll(() => true)) ownRemovedIds.add(child.id);
+  }
+}
+
+function isPluginOwned(node: BaseNode): boolean {
+  for (let n: BaseNode | null = node; n && n.type !== 'PAGE'; n = n.parent) {
+    if (pendingPaints.has(n.id) || isCursorLayer(n)) return true;
+  }
+  return false;
+}
+
+function onPageNodeChange(event: NodeChangeEvent): void {
+  const ours = pluginWrites > 0 || Date.now() < pluginQuietUntil;
+  const kept: HandEditChange[] = [];
+  for (const change of event.nodeChanges) {
+    if (change.origin === 'LOCAL' && ours) continue;
+    const node = change.node;
+    if ('removed' in node && node.removed) {
+      if (ownRemovedIds.delete(change.id)) continue;
+      if (isClaudeTouched(change.id, null)) continue;
+    } else {
+      try {
+        if (isPluginOwned(node as SceneNode)) continue;
+        if (isClaudeTouched(change.id, node as SceneNode)) continue;
+      } catch {
+        continue;
+      }
+    }
+    kept.push(change as unknown as HandEditChange);
+  }
+  if (kept.length > 0) handEdits.record(kept);
+}
+
+let watchedPage: PageNode | null = null;
+function watchCurrentPage(): void {
+  try {
+    watchedPage?.off('nodechange', onPageNodeChange);
+  } catch {
+    // page gone
+  }
+  watchedPage = figma.currentPage;
+  watchedPage.on('nodechange', onPageNodeChange);
+}
+watchCurrentPage();
+
 figma.on('currentpagechange', () => {
+  watchCurrentPage();
   // A cursor stranded on this page by an earlier crashed run (ours follows us).
   try {
     for (const child of figma.currentPage.children) {
@@ -4174,7 +4318,7 @@ figma.ui.onmessage = (message: ToPluginMessage) => {
   }
 
   if (message.type === 'ADD_ANNOTATION') {
-    void createAnnotationForNode(message);
+    void asPluginWrite(createAnnotationForNode(message));
     return;
   }
 
@@ -4199,7 +4343,7 @@ figma.ui.onmessage = (message: ToPluginMessage) => {
   }
 
   if (message.type === 'APPLY_DESIGN_MD') {
-    void applyDesignMdToFigma(message.content);
+    void asPluginWrite(applyDesignMdToFigma(message.content));
     return;
   }
 

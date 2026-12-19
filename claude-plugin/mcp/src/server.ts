@@ -831,7 +831,7 @@ server.registerTool(
   'status',
   {
     description:
-      'Check the DesignAgent bridge: returns the connected Figma file name, current page, and what is selected. Call this first to confirm the bridge is live.'
+      "Check the DesignAgent bridge: returns the connected Figma file name, current page, and what is selected. Call this first to confirm the bridge is live.\n\nAlso returns `handEdits`: what the designer changed by hand on the page since the last status call (created, deleted, or changed layers with what changed: position, size, text, fill, padding…, plus the new text for text edits; byCollaborator marks someone else's edit). Your own tool edits are left out. Reading it clears it. When any other tool reply carries a `handEdits` note, call status before building on those layers so you work from the designer's version, not your earlier one."
   },
   async () => run('status')
 );
