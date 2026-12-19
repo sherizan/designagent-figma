@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { lookup } from 'node:dns/promises';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -206,12 +207,45 @@ function waitForDevtools(chrome: ChildProcess): Promise<string> {
   });
 }
 
+// Only http(s), and never link-local / cloud metadata hosts (169.254.0.0/16, fe80::/10).
+// Loopback and private LAN addresses stay allowed: capturing a local dev server is the point.
+function isLinkLocal(address: string): boolean {
+  const a = address.toLowerCase();
+  return /^169\.254\./.test(a) || /^fe[89ab][0-9a-f]:/.test(a) || /^::ffff:169\.254\./.test(a);
+}
+
+export async function assertCapturableUrl(raw: string): Promise<void> {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`Not a valid URL: ${raw}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Only http:// and https:// pages can be captured, not ${parsed.protocol}`);
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (/^metadata(\.google)?\.internal$/i.test(host)) {
+    throw new Error(`Refusing to capture ${raw}: cloud metadata host.`);
+  }
+  let addrs: Array<{ address: string }> = [];
+  try {
+    addrs = await lookup(host, { all: true });
+  } catch {
+    return; // unresolvable: the browser will report the load error itself
+  }
+  if (addrs.some((x) => isLinkLocal(x.address))) {
+    throw new Error(`Refusing to capture ${raw}: link-local address.`);
+  }
+}
+
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 export async function capturePage(
   url: string,
   opts: { width: number; height?: number; timeoutMs?: number }
 ): Promise<{ html: string; title: string; height: number }> {
+  await assertCapturableUrl(url);
   const browser = findBrowser();
   if (!browser) {
     throw new Error(`Capturing a URL needs ${BROWSER_NAMES} installed (or DESIGNAGENT_BROWSER pointing at one).`);
@@ -260,6 +294,11 @@ export async function capturePage(
     }
     // A page that never fires load (a hung request, a long poll) is captured as it stands.
     await Promise.race([loaded, sleep(15000)]);
+    // A redirect must not leave http(s) or land on a link-local host.
+    const landed = await s<{ result: { value?: string } }>('Runtime.evaluate', { expression: 'location.href', returnByValue: true });
+    if (landed.result.value && landed.result.value !== url) {
+      await assertCapturableUrl(landed.result.value);
+    }
     await s('Runtime.evaluate', { expression: SETTLE, awaitPromise: true });
     const res = await s<{ result: { value?: string }; exceptionDetails?: { text?: string } }>('Runtime.evaluate', {
       expression: SERIALIZE,
