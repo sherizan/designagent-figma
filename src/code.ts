@@ -1345,10 +1345,14 @@ async function createDesignTree(message: {
 // so a caller never captures a half-painted frame.
 const pendingPaints = new Map<string, Promise<void>>();
 
-async function awaitPaint(nodeId: string | undefined, maxMs = 15000): Promise<void> {
+// Resolves true once the paint is done (or there was none), false if it gave up waiting.
+async function awaitPaint(nodeId: string | undefined, maxMs = 110000): Promise<boolean> {
   const waits = nodeId ? [pendingPaints.get(nodeId)] : Array.from(pendingPaints.values());
-  if (!waits.some(Boolean)) return;
-  await Promise.race([Promise.all(waits), new Promise((r) => setTimeout(r, maxMs))]);
+  if (!waits.some(Boolean)) return true;
+  return Promise.race([
+    Promise.all(waits).then(() => true),
+    new Promise<boolean>((r) => setTimeout(() => r(false), maxMs))
+  ]);
 }
 
 async function createDesignTreeInner(message: {
@@ -3602,9 +3606,11 @@ async function runBridgeCommandInner(
         if (targetId) {
           try {
             // Same rule as a standalone screenshot: no cursor layer while exporting.
+            // batch has a 60s budget in all, so its screenshot waits at most 30s for a paint.
             const image = await runBridgeCommand('take_screenshot', {
               nodeId: targetId,
-              scale: params.screenshotScale ?? 1
+              scale: params.screenshotScale ?? 1,
+              paintWaitMs: 30000
             });
             return { count: results.length, results, image };
           } catch (error) {
@@ -3618,12 +3624,17 @@ async function runBridgeCommandInner(
       }
       return { count: results.length, results };
     }
-    case 'take_screenshot':
+    case 'take_screenshot': {
       // Wait for a running html_to_design paint on the target first — outside the export
-      // queue so a slow paint can't block other exports — and never past the bridge's 20s
-      // call timeout: a partial capture beats an error.
-      await awaitPaint(typeof params.nodeId === 'string' ? params.nodeId : figma.currentPage.selection[0]?.id);
-      return enqueueExport(() => takeScreenshot(params));
+      // queue so a slow paint can't block other exports. A large page can take a minute;
+      // the server waits 120s for this call, so give up at 110s and say it's still painting.
+      const painted = await awaitPaint(
+        typeof params.nodeId === 'string' ? params.nodeId : figma.currentPage.selection[0]?.id,
+        typeof params.paintWaitMs === 'number' ? params.paintWaitMs : undefined
+      );
+      const shot = await enqueueExport(() => takeScreenshot(params));
+      return painted ? shot : { ...shot, stillPainting: true };
+    }
     case 'export_asset':
       return enqueueExport(() => exportAssets(params));
     case 'console_logs':

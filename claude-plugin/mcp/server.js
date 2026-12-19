@@ -25885,6 +25885,7 @@ function deriveProjectLabel(root) {
 var IS_BROKER = process.argv.includes("--broker");
 var PORT2 = Number(process.env.DESIGNAGENT_BRIDGE_PORT ?? 3790);
 var REQUEST_TIMEOUT_MS = 2e4;
+var SCREENSHOT_TIMEOUT_MS = 12e4;
 var SERVER_INSTANCE_ID = (0, import_node_crypto2.randomUUID)();
 function log(...args) {
   console.error("[designagent-mcp]", ...args);
@@ -27308,7 +27309,10 @@ server.registerTool(
         return {
           content: [
             { type: "text", text: JSON.stringify(rest) },
-            { type: "text", text: `${image.name ?? "node"} \u2014 ${Math.round(image.width ?? 0)}\xD7${Math.round(image.height ?? 0)}` },
+            {
+              type: "text",
+              text: `${image.name ?? "node"} \u2014 ${Math.round(image.width ?? 0)}\xD7${Math.round(image.height ?? 0)}` + (image.stillPainting ? " (still painting; take another screenshot shortly)" : "")
+            },
             { type: "image", data: image.base64, mimeType: image.mimeType }
           ]
         };
@@ -27436,14 +27440,18 @@ server.registerTool(
   },
   async (args) => {
     try {
-      const result = await callPlugin("take_screenshot", {
-        nodeId: args.nodeId,
-        scale: args.scale
-      });
+      const result = await callPlugin(
+        "take_screenshot",
+        {
+          nodeId: args.nodeId,
+          scale: args.scale
+        },
+        SCREENSHOT_TIMEOUT_MS
+      );
       if (!result?.base64) {
         return fail(new Error("No image was produced."));
       }
-      const caption = `${result.name ?? "node"} \u2014 ${Math.round(result.width ?? 0)}\xD7${Math.round(result.height ?? 0)}`;
+      const caption = `${result.name ?? "node"} \u2014 ${Math.round(result.width ?? 0)}\xD7${Math.round(result.height ?? 0)}` + (result.stillPainting ? " (still painting; take another screenshot shortly)" : "");
       return okImage(result.base64, result.mimeType ?? "image/png", caption);
     } catch (error2) {
       return fail(error2);

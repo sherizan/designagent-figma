@@ -28,6 +28,8 @@ import { resolveProjectRoot, deriveProjectLabel } from './project-root';
 const IS_BROKER = process.argv.includes('--broker');
 const PORT = Number(process.env.DESIGNAGENT_BRIDGE_PORT ?? 3790);
 const REQUEST_TIMEOUT_MS = 20000;
+// take_screenshot waits for a slow html_to_design paint (the sandbox gives up at 110s).
+const SCREENSHOT_TIMEOUT_MS = 120000;
 
 // Identifies this specific server process. Sent to the plugin in the handshake
 // ack so the plugin can tell when it has (re)paired with a *different* server
@@ -1774,14 +1776,21 @@ server.registerTool(
         'batch',
         { operations, screenshot: args.screenshot, screenshotScale: args.screenshotScale },
         60_000
-      )) as { image?: { base64: string; mimeType: string; name?: string; width?: number; height?: number } } & Record<string, unknown>;
+      )) as {
+        image?: { base64: string; mimeType: string; name?: string; width?: number; height?: number; stillPainting?: boolean };
+      } & Record<string, unknown>;
       countBatchOps(result);
       if (result?.image?.base64) {
         const { image, ...rest } = result;
         return {
           content: [
             { type: 'text', text: JSON.stringify(rest) },
-            { type: 'text', text: `${image.name ?? 'node'} — ${Math.round(image.width ?? 0)}×${Math.round(image.height ?? 0)}` },
+            {
+              type: 'text',
+              text:
+                `${image.name ?? 'node'} — ${Math.round(image.width ?? 0)}×${Math.round(image.height ?? 0)}` +
+                (image.stillPainting ? ' (still painting; take another screenshot shortly)' : '')
+            },
             { type: 'image', data: image.base64, mimeType: image.mimeType }
           ]
         };
@@ -1940,20 +1949,27 @@ server.registerTool(
   },
   async (args) => {
     try {
-      const result = (await callPlugin('take_screenshot', {
-        nodeId: args.nodeId,
-        scale: args.scale
-      })) as {
+      const result = (await callPlugin(
+        'take_screenshot',
+        {
+          nodeId: args.nodeId,
+          scale: args.scale
+        },
+        SCREENSHOT_TIMEOUT_MS
+      )) as {
         base64?: string;
         mimeType?: string;
         name?: string;
         width?: number;
         height?: number;
+        stillPainting?: boolean;
       };
       if (!result?.base64) {
         return fail(new Error('No image was produced.'));
       }
-      const caption = `${result.name ?? 'node'} — ${Math.round(result.width ?? 0)}×${Math.round(result.height ?? 0)}`;
+      const caption =
+        `${result.name ?? 'node'} — ${Math.round(result.width ?? 0)}×${Math.round(result.height ?? 0)}` +
+        (result.stillPainting ? ' (still painting; take another screenshot shortly)' : '');
       return okImage(result.base64, result.mimeType ?? 'image/png', caption);
     } catch (error) {
       return fail(error);
