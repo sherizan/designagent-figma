@@ -30,7 +30,10 @@ to build production UI from it the design-system-faithful way.
   - motion (Beta): `list_animation_styles`, `apply_animation`, `export_asset` with
     `format: "mp4" | "webm" | "gif"`
   - html → design: `html_to_design` — render HTML (a string or a project `.html` file
-    path) into real Figma layers ("render index.html into Figma")
+    path) into real Figma layers ("render index.html into Figma"), or capture a running app
+    with `url` (localhost or public; `widths: [390, 1280]` for several breakpoints). Capturing
+    uses your installed Chrome, Edge or Brave headless, with a throwaway profile, so pages behind
+    a login are out of reach.
 
   Tools appear as `mcp__plugin_designagent_designagent__<tool>`.
 
