@@ -1333,11 +1333,20 @@ async function createDesignTree(message: {
   replaceId?: string;
   useDesignSystem?: boolean;
 }): Promise<void> {
-  dsLookup = message.useDesignSystem === false ? null : await buildDsLookup().catch(() => null);
+  // Paints overlap (html_to_design answers before painting, and url captures send one render
+  // per width), so the lookup lives while any design-system render is still painting.
+  const usesDs = message.useDesignSystem !== false;
+  if (usesDs) {
+    dsRenders += 1;
+    if (!dsLookup) dsLookup = await buildDsLookup().catch(() => null);
+  }
   try {
     await createDesignTreeInner(message);
   } finally {
-    dsLookup = null;
+    if (usesDs) {
+      dsRenders -= 1;
+      if (dsRenders === 0) dsLookup = null;
+    }
   }
 }
 
@@ -1534,7 +1543,10 @@ interface DsLookup {
   paints: Map<string, PaintStyle>;
   texts: Map<string, TextStyle>;
 }
-let dsLookup: DsLookup | null = null; // ponytail: one render at a time; renders don't overlap in practice
+// Shared by overlapping renders; a useDesignSystem:false render that overlaps one that binds
+// will bind too (ponytail: per-render lookups if that ever matters).
+let dsLookup: DsLookup | null = null;
+let dsRenders = 0;
 
 function isSolidRgba(value: unknown): value is RGBA {
   return !!value && typeof value === 'object' && 'r' in value && 'g' in value && 'b' in value;

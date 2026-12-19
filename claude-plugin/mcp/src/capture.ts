@@ -46,29 +46,35 @@ export function findBrowser(): string | null {
 // Runs inside the captured page. Freezes it into static HTML: inlines images, keeps
 // layout-relevant CSS, and applies the fixes the html_to_design importer needs.
 const SERIALIZE = `(async () => {
-  const MAX_IMAGES = 40, MAX_BYTES = 4 * 1024 * 1024;
-  const abs = (u, base) => { try { return new URL(u, base).href; } catch { return u; } };
+  // Image inlining: each fetch times out, a few run at once, the whole phase has a deadline,
+  // and only real images count against the budget (fonts and misses don't).
+  const MAX_IMAGES = 60, MAX_BYTES = 4 * 1024 * 1024, MAX_TOTAL = 20 * 1024 * 1024;
+  const PHASE_END = Date.now() + 10000;
+  let images = 0, total = 0;
   const cache = new Map();
-  let budget = MAX_IMAGES;
-  const toDataUrl = async (url) => {
+  const abs = (u, base) => { try { return new URL(u, base).href; } catch { return u; } };
+  const fetchImage = async (url) => {
     if (!/^https?:/i.test(url)) return null;
-    if (cache.has(url)) return cache.get(url);
-    if (budget <= 0) return null;
-    budget--;
-    let out = null;
+    if (images >= MAX_IMAGES || total >= MAX_TOTAL || Date.now() > PHASE_END) return null;
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: AbortSignal.timeout(Math.max(500, Math.min(3000, PHASE_END - Date.now()))) });
       const type = res.headers.get('content-type') || '';
-      if (res.ok && type.startsWith('image/')) {
-        const blob = await res.blob();
-        if (blob.size <= MAX_BYTES) {
-          out = await new Promise((resolve) => { const r = new FileReader(); r.onload = () => resolve(r.result); r.onerror = () => resolve(null); r.readAsDataURL(blob); });
-        }
-      }
-    } catch {}
-    cache.set(url, out);
-    return out;
+      if (!res.ok || !type.startsWith('image/')) return null;
+      const blob = await res.blob();
+      if (blob.size > MAX_BYTES || total + blob.size > MAX_TOTAL || images >= MAX_IMAGES) return null;
+      images++; total += blob.size;
+      return await new Promise((resolve) => { const r = new FileReader(); r.onload = () => resolve(r.result); r.onerror = () => resolve(null); r.readAsDataURL(blob); });
+    } catch { return null; }
   };
+  const toDataUrl = (url) => { if (!cache.has(url)) cache.set(url, fetchImage(url)); return cache.get(url); };
+  const inlineAll = async (urls) => {
+    const list = Array.from(new Set(urls));
+    let next = 0;
+    const worker = async () => { while (next < list.length) { await toDataUrl(list[next++]); } };
+    await Promise.all(Array.from({ length: 6 }, worker));
+  };
+  const URL_RE = /url\\((['"]?)(?!data:|#|about:)([^'")]+)\\1\\)/g;
+  const absolutize = (text, base) => text.replace(URL_RE, (m, q, u) => 'url("' + abs(u.trim(), base) + '")');
 
   // Viewport heights would balloon in the importer's tall render frame: freeze vh to px,
   // in declaration values only (Tailwind class names contain "vh" too).
@@ -83,22 +89,55 @@ const SERIALIZE = `(async () => {
     const base = sheet.href || location.href;
     let text = '';
     try { walk(sheet.cssRules); text = Array.from(sheet.cssRules).map((r) => r.cssText).join('\\n'); }
-    catch { try { text = freeze(await (await fetch(sheet.href)).text()); } catch {} }
-    text = text.replace(/url\\((['"]?)(?!data:|#|about:)([^'")]+)\\1\\)/g, (m, q, u) => 'url("' + abs(u.trim(), base) + '")');
+    catch { try { text = await (await fetch(sheet.href, { signal: AbortSignal.timeout(3000) })).text(); } catch {} }
+    text = absolutize(text, base);
     const media = sheet.media && sheet.media.mediaText;
     if (media && media !== 'all') text = '@media ' + media + '{' + text + '}';
     css += text + '\\n';
   }
   // Keep @font-face: frameworks ship metric-matched fallbacks (next/font's "Geist Fallback" is
   // local Arial resized to Geist's metrics), so text measures right even when the web font can't load.
-  const cssUrls = Array.from(new Set(Array.from(css.matchAll(/url\\("(https?:[^"]+)"\\)/g)).map((m) => m[1])));
-  for (const u of cssUrls) { const d = await toDataUrl(u); if (d) css = css.split('url("' + u + '")').join('url("' + d + '")'); }
-  // The importer measures synchronously, so anything mid-animation would read as invisible.
-  css += '*,*::before,*::after{animation:none!important;transition:none!important}\\n';
+  // Its src urls are not images, so they're left out of inlining.
+  const cssForImages = css.replace(/@font-face\\s*{[^}]*}/g, '');
+  const cssUrls = Array.from(cssForImages.matchAll(/url\\("(https?:[^"]+)"\\)/g)).map((m) => m[1]);
+  // The importer measures synchronously, so anything mid-animation would read as invisible;
+  // and html/body heights must not resolve against its 4000px render frame.
+  css += '*,*::before,*::after{animation:none!important;transition:none!important}\\nhtml,body{height:auto!important}\\n';
 
+  // Mark live elements we need to rewrite in the clone (same document order there).
+  const liveAll = Array.from(document.querySelectorAll('*'));
+  liveAll.forEach((el, i) => {
+    const cs = getComputedStyle(el);
+    if (cs.position === 'fixed') {
+      const r = el.getBoundingClientRect();
+      el.setAttribute('data-da-fixed', Math.round(r.top) + ',' + Math.round(r.left) + ',' + Math.round(r.width));
+    }
+  });
   const live = Array.from(document.querySelectorAll('img'));
   const clone = document.documentElement.cloneNode(true);
+
+  // Inline style attributes: freeze vh and absolutize url() like stylesheet rules.
+  const styled = Array.from(clone.querySelectorAll('[style]'));
+  for (const el of styled) {
+    const v = el.getAttribute('style') || '';
+    el.setAttribute('style', absolutize(freeze(v), location.href));
+  }
+  const inlineUrls = styled.flatMap((el) => Array.from((el.getAttribute('style') || '').matchAll(/url\\("(https?:[^"]+)"\\)/g)).map((m) => m[1]));
+
+  // Fixed elements become absolute at their scroll-0 spot, so a bottom banner doesn't land at
+  // the bottom of the importer's 4000px frame.
+  clone.querySelectorAll('[data-da-fixed]').forEach((el) => {
+    const [top, left, width] = (el.getAttribute('data-da-fixed') || '0,0,0').split(',');
+    el.removeAttribute('data-da-fixed');
+    el.setAttribute('style', (el.getAttribute('style') || '') + ';position:absolute;top:' + top + 'px;left:' + left + 'px;width:' + width + 'px;bottom:auto;right:auto');
+  });
+  document.querySelectorAll('[data-da-fixed]').forEach((el) => el.removeAttribute('data-da-fixed'));
+
+  // <img> first, so a page full of CSS images can't starve the visible ones.
   const imgs = Array.from(clone.querySelectorAll('img'));
+  const imgSrcs = imgs.map((img, i) => live[i] && (live[i].currentSrc || live[i].src)).filter(Boolean);
+  await inlineAll(imgSrcs);
+  await inlineAll(inlineUrls.concat(cssUrls));
   for (let i = 0; i < imgs.length; i++) {
     const img = imgs[i];
     const src = live[i] && (live[i].currentSrc || live[i].src);
@@ -106,6 +145,17 @@ const SERIALIZE = `(async () => {
     if (!src) continue;
     img.setAttribute('src', (await toDataUrl(src)) || src);
   }
+  const swap = async (text) => {
+    for (const u of Array.from(new Set(Array.from(text.matchAll(/url\\("(https?:[^"]+)"\\)/g)).map((m) => m[1])))) {
+      const d = await toDataUrl(u);
+      if (d) text = text.split('url("' + u + '")').join('url("' + d + '")');
+    }
+    return text;
+  };
+  for (const el of styled) el.setAttribute('style', await swap(el.getAttribute('style') || ''));
+  // Only the image part of the stylesheet is swapped; @font-face src urls stay as they are.
+  css = await swap(css);
+
   clone.querySelectorAll('picture source').forEach((n) => n.remove());
   clone.querySelectorAll('script,noscript,template,style,link').forEach((n) => n.remove());
   // A collapsed <details> keeps only its summary.
@@ -117,7 +167,7 @@ const SERIALIZE = `(async () => {
     const wrap = document.createElement('div');
     wrap.setAttribute('data-name', 'Page');
     const layout = bs.display === 'flex' ? 'display:flex;flex-direction:' + bs.flexDirection : 'display:block';
-    wrap.setAttribute('style', 'background-color:' + bs.backgroundColor + ';padding:' + bs.padding + ';min-height:' + window.innerHeight + 'px;' + layout + ';color:' + bs.color + ';font-family:' + bs.fontFamily);
+    wrap.setAttribute('style', 'position:relative;background-color:' + bs.backgroundColor + ';padding:' + bs.padding + ';min-height:' + window.innerHeight + 'px;' + layout + ';color:' + bs.color + ';font-family:' + bs.fontFamily);
     while (cb.firstChild) wrap.appendChild(cb.firstChild);
     cb.appendChild(wrap);
   }
